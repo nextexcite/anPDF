@@ -1,5 +1,5 @@
 """Real qpdf cross-surface qualification. Requires built anpdf, qpdf 12.4.2, Poppler."""
-import argparse,hashlib,importlib.util,io,json,os,pathlib,pty,shutil,socket,struct,subprocess,sys,tempfile,time,urllib.request,urllib.error,zlib
+import argparse,fcntl,hashlib,importlib.util,io,json,os,pathlib,pty,select,shutil,signal,socket,struct,subprocess,sys,tempfile,termios,time,urllib.request,urllib.error,zlib
 from PIL import Image
 from pypdf import PdfReader, PdfWriter
 from pypdf.annotations import Text, Link
@@ -1179,6 +1179,90 @@ def run(routine=False):
         assert code==0 and b'outline (4)' in tty_outline and b'keywords: ax, outline, metadata' in tty_outline and b'Chapter 1 (p. 1)' in tty_outline and b'    Section 1.1 (p. 2)' in tty_outline,tty_outline
         code,tty_pw=run_pty(['inspect','--root',str(roots['cli']),'--qpdf',str(QPDF),'--prompt-password','locked-read.pdf'],feed=b'read-user-secret\n')
         assert code==0 and b'Password:' in tty_pw and b'read-user-secret' not in tty_pw and b'encrypted' in tty_pw and b'Chapter 1 (p. 1)' in tty_pw,tty_pw
+        def check_prompt_signal_restores_echo(sig_name):
+            mfd,sfd=pty.openpty()
+            try:
+                def pty_lflag():
+                    try:
+                        return termios.tcgetattr(sfd)[3]
+                    except termios.error:
+                        return termios.tcgetattr(mfd)[3]
+                attrs=termios.tcgetattr(sfd)
+                attrs[3]|=termios.ECHO|termios.ISIG|termios.ICANON
+                termios.tcsetattr(sfd,termios.TCSANOW,attrs)
+                def child_tty():
+                    os.setsid()
+                    fcntl.ioctl(0,termios.TIOCSCTTY,0)
+                proc=subprocess.Popen(
+                    [str(BIN),'inspect','--root',str(roots['cli']),'--qpdf',str(QPDF),'--prompt-password','locked-read.pdf'],
+                    stdin=sfd,stdout=sfd,stderr=sfd,preexec_fn=child_tty,close_fds=True,
+                )
+                buf=b'';deadline=time.time()+10;signaled=False
+                while time.time()<deadline:
+                    rlist,_,_=select.select([mfd],[],[],0.05)
+                    if rlist:
+                        try:
+                            chunk=os.read(mfd,4096)
+                        except OSError:
+                            chunk=b''
+                        if chunk:buf+=chunk
+                    if not signaled and b'Password:' in buf:
+                        assert (pty_lflag()&termios.ECHO)==0,(sig_name,pty_lflag())
+                        if sig_name=='SIGINT':
+                            os.write(mfd,b'\x03')
+                        else:
+                            os.kill(proc.pid,signal.SIGTERM)
+                        signaled=True
+                    if signaled and proc.poll() is not None:
+                        break
+                assert signaled,(sig_name,buf)
+                rc=proc.wait(timeout=5)
+                while select.select([mfd],[],[],0.05)[0]:
+                    try:
+                        chunk=os.read(mfd,4096)
+                    except OSError:
+                        break
+                    if not chunk:break
+                    buf+=chunk
+                expected_rc=128+(signal.SIGINT if sig_name=='SIGINT' else signal.SIGTERM)
+                assert rc==expected_rc,(sig_name,rc,buf)
+                assert (pty_lflag()&termios.ECHO)!=0,(sig_name,pty_lflag(),buf)
+                assert b'TIMEOUT' in buf,(sig_name,buf)
+            finally:
+                os.close(mfd);os.close(sfd)
+        check_prompt_signal_restores_echo('SIGINT')
+        check_prompt_signal_restores_echo('SIGTERM')
+        # Broad 2,000-bookmark PDF with a shared 20 KiB destination array:
+        # omitting qpdf's `pages` key avoids multi-10MB per-page outline
+        # duplication while bounding evidence hashing on oversized targets.
+        broad_pdf=roots['cli']/'broad-shared-dest.pdf'
+        big_str='x'*20480
+        objs=[
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R >>\nendobj\n",
+            b"2 0 obj\n<< /Type /Pages /Kids [ 3 0 R ] /Count 1 >>\nendobj\n",
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [ 0 0 200 200 ] >>\nendobj\n",
+            f"4 0 obj\n[ 3 0 R /Fit ({big_str}) ]\nendobj\n".encode(),
+            b"5 0 obj\n<< /Type /Outlines /First 6 0 R /Last 2005 0 R /Count 2000 >>\nendobj\n",
+        ]
+        for i in range(2000):
+            oid=6+i
+            nxt=f" /Next {oid+1} 0 R" if i<1999 else ""
+            prv=f" /Prev {oid-1} 0 R" if i>0 else ""
+            objs.append(f"{oid} 0 obj\n<< /Title (Item {i}) /Parent 5 0 R{prv}{nxt} /Dest 4 0 R >>\nendobj\n".encode())
+        raw=bytearray(b"%PDF-1.7\n");offs=[0]
+        for o in objs:offs.append(len(raw));raw.extend(o)
+        xr=len(raw);raw.extend(f"xref\n0 {len(offs)}\n0000000000 65535 f \n".encode())
+        for off in offs[1:]:raw.extend(f"{off:010d} 00000 n \n".encode())
+        raw.extend(f"trailer\n<< /Size {len(offs)} /Root 1 0 R >>\nstartxref\n{xr}\n%%EOF\n".encode())
+        broad_pdf.write_bytes(bytes(raw))
+        try:
+            r=sh(['inspect','--root',str(roots['cli']),'--qpdf',str(QPDF),'broad-shared-dest.pdf'])
+            assert r.returncode==0,r.stderr
+            br=json.loads(r.stdout)['result']
+            assert len(br['outline'])==1000 and br.get('outlineTruncated') is True,(len(br['outline']),br.get('outlineTruncated'))
+            assert 'bookmarks' not in br['preservationEvidence'],br['preservationEvidence']
+        finally:
+            broad_pdf.unlink(missing_ok=True)
         r=sh(['inspect','--root',str(roots['cli']),'--qpdf',str(QPDF)],input=json.dumps({'input':{'path':'one.pdf'}})+'\n');assert r.returncode==0 and json.loads(r.stdout)['result']['pageCount']==1,r.stderr
         mcp_send(mcp,{'jsonrpc':'2.0','id':100,'method':'tools/call','params':{'name':'fillForms','arguments':{}}});assert mcp_read(mcp)['error']['code']==-32602
 

@@ -427,6 +427,20 @@ fn preservation_statuses_and_required_failure_do_not_publish() {
         preservation_status(&[unknown], &rich, None)["annotations"],
         "omitted"
     );
+    let mut open_report = rich.clone();
+    open_report["preservationEvidence"]["bookmarks"] =
+        json!(r#"[{"l":1,"o":true,"t":"abc","p":1,"d":"def"}]"#);
+    let mut collapsed_report = open_report.clone();
+    collapsed_report["preservationEvidence"]["bookmarks"] =
+        json!(r#"[{"l":1,"o":false,"t":"abc","p":1,"d":"def"}]"#);
+    assert_eq!(
+        preservation_status(&[open_report.clone()], &open_report, None)["bookmarks"],
+        "preserved"
+    );
+    assert_eq!(
+        preservation_status(&[open_report], &collapsed_report, None)["bookmarks"],
+        "omitted"
+    );
     let t = tempfile::tempdir().unwrap();
     fs::write(t.path().join("in.pdf"), b"original").unwrap();
     fs::write(t.path().join("existing.pdf"), b"existing").unwrap();

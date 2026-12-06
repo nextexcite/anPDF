@@ -13,8 +13,8 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicI32, Ordering},
     },
     time::Duration,
 };
@@ -2404,26 +2404,80 @@ fn read_secret_file(flag: &str, path: &str) -> Result<String> {
 }
 
 #[cfg(unix)]
+struct SyncTermios(std::cell::UnsafeCell<libc::termios>);
+
+#[cfg(unix)]
+unsafe impl Sync for SyncTermios {}
+
+#[cfg(unix)]
+static PROMPT_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(unix)]
+static PROMPT_SAVED: SyncTermios = SyncTermios(std::cell::UnsafeCell::new(unsafe {
+    std::mem::MaybeUninit::zeroed().assume_init()
+}));
+#[cfg(unix)]
+static PROMPT_FD: AtomicI32 = AtomicI32::new(-1);
+#[cfg(unix)]
+static PROMPT_NEWLINE: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
+static PROMPT_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+#[cfg(unix)]
+extern "C" fn prompt_signal_handler(sig: libc::c_int) {
+    PROMPT_SIGNAL.store(sig, Ordering::SeqCst);
+    let fd = PROMPT_FD.swap(-1, Ordering::AcqRel);
+    if fd >= 0 {
+        unsafe {
+            libc::tcsetattr(fd, libc::TCSANOW, PROMPT_SAVED.0.get());
+            if PROMPT_NEWLINE.swap(false, Ordering::AcqRel) {
+                let _ = libc::write(fd, b"\n".as_ptr().cast::<libc::c_void>(), 1);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn take_prompt_signal() -> Option<i32> {
+    let sig = PROMPT_SIGNAL.swap(0, Ordering::SeqCst);
+    (sig > 0).then_some(sig)
+}
+
+#[cfg(unix)]
 struct EchoGuard {
     fd: libc::c_int,
     saved: libc::termios,
-    newline_on_drop: bool,
+    echo_modified: bool,
+    prev_actions: [(libc::c_int, libc::sigaction, bool); 3],
+    _lock: MutexGuard<'static, ()>,
 }
 
 #[cfg(unix)]
 impl Drop for EchoGuard {
     fn drop(&mut self) {
-        unsafe {
-            libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved);
-            if self.newline_on_drop {
-                let _ = libc::write(self.fd, b"\n".as_ptr().cast::<libc::c_void>(), 1);
+        PROMPT_FD.swap(-1, Ordering::AcqRel);
+        if self.echo_modified {
+            unsafe {
+                libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved);
+                if PROMPT_NEWLINE.swap(false, Ordering::AcqRel) {
+                    let _ = libc::write(self.fd, b"\n".as_ptr().cast::<libc::c_void>(), 1);
+                }
+            }
+        } else {
+            PROMPT_NEWLINE.store(false, Ordering::Release);
+        }
+        for (sig, prev, installed) in &self.prev_actions {
+            if *installed {
+                unsafe {
+                    libc::sigaction(*sig, prev, std::ptr::null_mut());
+                }
             }
         }
     }
 }
 
 /// Hidden prompt on `/dev/tty`: termios echo MUST be disabled and verified
-/// before prompting or reading, and restored via RAII on every exit path.
+/// before prompting or reading, and restored via RAII + async-signal-safe
+/// signal handling on every exit path (including SIGINT/SIGTERM/SIGHUP).
 #[cfg(unix)]
 fn prompt_secret(prompt: &str) -> Result<String> {
     let mut tty = std::fs::OpenOptions::new()
@@ -2451,38 +2505,104 @@ fn prompt_secret_from_file(prompt: &str, tty: &mut std::fs::File) -> Result<Stri
     if unsafe { libc::tcgetattr(fd, &mut saved) } != 0 {
         return Err(no_echo());
     }
-    let mut silent = saved;
-    silent.c_lflag &= !libc::ECHO;
-    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &silent) } != 0 {
-        return Err(no_echo());
+    let lock = PROMPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    PROMPT_SIGNAL.store(0, Ordering::SeqCst);
+    PROMPT_NEWLINE.store(false, Ordering::Release);
+    unsafe {
+        *PROMPT_SAVED.0.get() = saved;
     }
+    let zero_action: libc::sigaction = unsafe { std::mem::zeroed() };
     let mut guard = EchoGuard {
         fd,
         saved,
-        newline_on_drop: false,
+        echo_modified: false,
+        prev_actions: [
+            (libc::SIGINT, zero_action, false),
+            (libc::SIGTERM, zero_action, false),
+            (libc::SIGHUP, zero_action, false),
+        ],
+        _lock: lock,
     };
+    let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+    sa.sa_sigaction = prompt_signal_handler as *const () as libc::sighandler_t;
+    sa.sa_flags = 0; // Interrupt blocking tty read() instead of restarting on signal.
+    unsafe {
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaddset(&mut sa.sa_mask, libc::SIGINT);
+        libc::sigaddset(&mut sa.sa_mask, libc::SIGTERM);
+        libc::sigaddset(&mut sa.sa_mask, libc::SIGHUP);
+    }
+    for (sig, prev, installed) in &mut guard.prev_actions {
+        if unsafe { libc::sigaction(*sig, &sa, prev) } != 0 {
+            return Err(no_echo());
+        }
+        *installed = true;
+    }
+    if PROMPT_SIGNAL.load(Ordering::SeqCst) != 0 {
+        return Err(bad("password entry cancelled"));
+    }
+    let mut silent = saved;
+    silent.c_lflag &= !libc::ECHO;
+    guard.echo_modified = true;
+    PROMPT_FD.store(fd, Ordering::Release);
+    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &silent) } != 0 {
+        return Err(no_echo());
+    }
     let mut actual: libc::termios = unsafe { std::mem::zeroed() };
     if unsafe { libc::tcgetattr(fd, &mut actual) } != 0 || (actual.c_lflag & libc::ECHO) != 0 {
         return Err(no_echo());
     }
-    guard.newline_on_drop = true;
+    if PROMPT_SIGNAL.load(Ordering::SeqCst) != 0 {
+        return Err(bad("password entry cancelled"));
+    }
     tty.write_all(prompt.as_bytes())?;
     tty.flush()?;
+    PROMPT_NEWLINE.store(true, Ordering::Release);
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
     let mut terminated = false;
     loop {
-        let n = tty.read(&mut byte)?;
-        if n == 0 {
-            break;
+        if PROMPT_SIGNAL.load(Ordering::SeqCst) != 0 {
+            return Err(bad("password entry cancelled"));
         }
-        if byte[0] == b'\n' {
-            terminated = true;
-            break;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pfd, 1, 50) };
+        if ready == 0 {
+            continue;
         }
-        line.push(byte[0]);
-        if line.len() > 1024 {
-            return Err(bad("password entry too long"));
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                if PROMPT_SIGNAL.load(Ordering::SeqCst) != 0 {
+                    return Err(bad("password entry cancelled"));
+                }
+                continue;
+            }
+            return Err(err.into());
+        }
+        match tty.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    terminated = true;
+                    break;
+                }
+                line.push(byte[0]);
+                if line.len() > 1024 {
+                    return Err(bad("password entry too long"));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                if PROMPT_SIGNAL.load(Ordering::SeqCst) != 0 {
+                    return Err(bad("password entry cancelled"));
+                }
+                continue;
+            }
+            Err(e) => return Err(e.into()),
         }
     }
     // A bare Enter is an intentionally empty password (an owner-only
@@ -3216,14 +3336,21 @@ async fn async_main() {
                             None => read(std::io::stdin())?,
                         })
                         .map_err(|e| bad(format!("request is not valid JSON: {e}")))?;
-                        fill_protect_secrets(
+                        if let Err(err) = fill_protect_secrets(
                             &o.command,
                             o.dry,
                             password_file.as_deref(),
                             owner_password_file.as_deref(),
                             prompt_password,
                             &mut request,
-                        )?;
+                        ) {
+                            #[cfg(unix)]
+                            if let Some(sig) = take_prompt_signal() {
+                                eprintln!("{}", Error("TIMEOUT", None).envelope(op));
+                                std::process::exit(128 + sig);
+                            }
+                            return Err(err);
+                        }
                         let mut control = Control::default();
                         // Progress goes on stderr only when every stream is a
                         // terminal and --json is off — pipes stay byte-exact.
