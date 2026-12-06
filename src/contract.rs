@@ -102,6 +102,22 @@ pub fn invalid_detail(id: &str, value: &Value) -> Option<String> {
             }
         }
     }
+    if let Some(crop) = value.get("crop").and_then(Value::as_object)
+        && let (Some(l), Some(b), Some(r), Some(t)) = (
+            crop.get("left").and_then(Value::as_f64),
+            crop.get("bottom").and_then(Value::as_f64),
+            crop.get("right").and_then(Value::as_f64),
+            crop.get("top").and_then(Value::as_f64),
+        )
+        && (!l.is_finite()
+            || !b.is_finite()
+            || !r.is_finite()
+            || !t.is_finite()
+            || l >= r
+            || b >= t)
+    {
+        return Some("/crop: left must be less than right and bottom must be less than top".into());
+    }
     None
 }
 /// Whether a rejected instance holds a `password`/`ownerPassword` key at

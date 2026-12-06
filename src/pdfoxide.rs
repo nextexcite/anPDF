@@ -2,7 +2,8 @@ use crate::{
     BackendRegistry,
     backend::{
         Control, ExtractTextBackend, MAX_PNG_BYTES, MAX_RENDER_PIXELS, MAX_TEXT_RESPONSE_BYTES,
-        RenderPageBackend, child_rss_exceeded, limit_worker, validate_render_dimensions,
+        RenderPageBackend, RenderSpec, child_rss_exceeded, limit_worker_as,
+        validate_render_dimensions,
     },
     error::{Error, Result},
 };
@@ -56,7 +57,17 @@ impl PdfOxide {
             .stdin(Stdio::null())
             .stdout(output)
             .stderr(Stdio::null());
-        limit_worker(&mut cmd, file_limit as libc::rlim_t);
+        let cpu_secs = control
+            .remaining()
+            .as_secs()
+            .saturating_add(30)
+            .clamp(30, 600);
+        limit_worker_as(
+            &mut cmd,
+            file_limit as libc::rlim_t,
+            cpu_secs,
+            768 * 1024 * 1024,
+        );
         let mut child = cmd
             .spawn()
             .map_err(|_| Error("BACKEND_UNAVAILABLE", None))?;
@@ -124,11 +135,22 @@ impl RenderPageBackend for PdfOxide {
     fn render_page(
         &self,
         input: &Path,
-        page: u64,
-        dpi: u32,
+        spec: &RenderSpec,
         output: &Path,
         control: &Control,
     ) -> Result<Vec<Value>> {
+        if spec.include_forms {
+            return Err(Error(
+                "UNSUPPORTED_OPERATION",
+                Some("pdfoxide does not support includeForms; use engine \"pdfium\"".into()),
+            ));
+        }
+        if spec.crop.is_some() {
+            return Err(Error(
+                "UNSUPPORTED_OPERATION",
+                Some("pdfoxide does not support crop; use engine \"pdfium\"".into()),
+            ));
+        }
         let output = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -137,8 +159,9 @@ impl RenderPageBackend for PdfOxide {
             &[
                 "render".into(),
                 input.into(),
-                page.to_string().into(),
-                dpi.to_string().into(),
+                spec.page.to_string().into(),
+                spec.dpi.to_string().into(),
+                (if spec.include_annotations { "1" } else { "0" }).into(),
             ],
             output,
             MAX_PNG_BYTES,
@@ -229,7 +252,13 @@ fn render_dimensions(
     Ok(dimensions)
 }
 
-fn rasterize(doc: &PdfDocument, page: usize, dpi: u32, mut output: impl Write) -> Result<()> {
+fn rasterize(
+    doc: &PdfDocument,
+    page: usize,
+    dpi: u32,
+    include_annotations: bool,
+    mut output: impl Write,
+) -> Result<()> {
     let page_dict = doc
         .get_page(page - 1)
         .map_err(|_| Error("INVALID_PDF", None))?;
@@ -255,7 +284,7 @@ fn rasterize(doc: &PdfDocument, page: usize, dpi: u32, mut output: impl Write) -
         .map_err(|_| Error("INVALID_PDF", None))?;
     let dimensions = render_dimensions(info.media_box, info.crop_box, info.rotation, dpi)?;
     let mut options = RenderOptions::with_dpi(dpi);
-    options.render_annotations = false;
+    options.render_annotations = include_annotations;
     options.max_output_pixels = MAX_RENDER_PIXELS;
     let image = render_page(doc, page - 1, &options).map_err(|_| Error("INVALID_PDF", None))?;
     if (image.width, image.height) != dimensions {
@@ -299,10 +328,16 @@ fn run_worker(mut args: impl Iterator<Item = OsString>, mut output: impl Write) 
         j if j == OsStr::new("render") => {
             let page = page(args.next().ok_or(Error("INVALID_REQUEST", None))?)?;
             let dpi = number(args.next().ok_or(Error("INVALID_REQUEST", None))?)?;
+            let include_annotations = match args.next() {
+                None => false,
+                Some(v) if v == OsStr::new("0") => false,
+                Some(v) if v == OsStr::new("1") => true,
+                Some(_) => return Err(Error("INVALID_REQUEST", None)),
+            };
             if !(36..=300).contains(&dpi) || args.next().is_some() {
                 return Err(Error("INVALID_REQUEST", None));
             }
-            rasterize(&doc, page, dpi as u32, &mut output)?;
+            rasterize(&doc, page, dpi as u32, include_annotations, &mut output)?;
         }
         _ => return Err(Error("INVALID_REQUEST", None)),
     }

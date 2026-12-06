@@ -1,7 +1,7 @@
 use crate::{
     backend::{
         Control, ExtractTextBackend, MAX_TEXT_RESPONSE_BYTES, PageRasterizer, Qpdf,
-        RenderPageBackend, validate_render_dimensions,
+        RenderPageBackend, RenderSpec, validate_render_dimensions,
     },
     error::{Error, Result},
     resample::{
@@ -58,7 +58,10 @@ impl PdfiumProvider {
                     Some("TIMEOUT") => "TIMEOUT",
                     _ => "INTERNAL",
                 },
-                value["error"]["message"].as_str().map(String::from),
+                value["detail"]
+                    .as_str()
+                    .or_else(|| value["error"]["message"].as_str())
+                    .map(String::from),
             ));
         }
         Ok(value)
@@ -84,15 +87,27 @@ impl RenderPageBackend for PdfiumProvider {
     fn render_page(
         &self,
         input: &Path,
-        page: u64,
-        dpi: u32,
+        spec: &RenderSpec,
         output: &Path,
         control: &Control,
     ) -> Result<Vec<Value>> {
-        self.run(
-            json!({"input":input,"page":page,"dpi":dpi,"output":output}),
-            control,
-        )?;
+        let mut req = json!({
+            "input": input,
+            "page": spec.page,
+            "dpi": spec.dpi,
+            "includeAnnotations": spec.include_annotations,
+            "includeForms": spec.include_forms,
+            "output": output,
+        });
+        if let Some(crop) = spec.crop {
+            req["crop"] = json!({
+                "left": crop.left,
+                "bottom": crop.bottom,
+                "right": crop.right,
+                "top": crop.top,
+            });
+        }
+        self.run(req, control)?;
         Ok(Vec::new())
     }
 }
@@ -145,14 +160,95 @@ const UNCLEAR_OPS: &[&[u8]] = &[b"BDC", b"EMC", b"MP", b"DP", b"sh"];
 const TRACED_PATH_FLOOR: usize = 64;
 
 fn page_render_config((width, height): (u32, u32)) -> PdfRenderConfig {
-    // With form drawing off, PDFium uses a transform matrix. A fixed bitmap
-    // size alone leaves that matrix at 1:1, regardless of the requested DPI.
+    page_render_config_with((width, height), false, false)
+}
+
+fn page_render_config_with(
+    (width, height): (u32, u32),
+    include_annotations: bool,
+    include_forms: bool,
+) -> PdfRenderConfig {
+    // With form drawing off, PDFium uses a transform matrix; with form drawing
+    // on, PDFium renders via FPDF_RenderPageBitmap + FPDF_FFLDraw. `set_target_size`
+    // scales both paths accurately to the DPI-derived pixel dimensions.
     PdfRenderConfig::new()
-        .render_annotations(false)
-        .render_form_data(false)
+        .render_annotations(include_annotations)
+        .render_form_data(include_forms)
         .set_target_size(width as i32, height as i32)
         .clear_before_rendering(true)
         .set_clear_color(PdfColor::WHITE)
+}
+
+type BoxRect = (f64, f64, f64, f64);
+
+fn normalize_rect([x0, y0, x1, y1]: [f64; 4]) -> Option<BoxRect> {
+    if ![x0, y0, x1, y1].iter().all(|n| n.is_finite()) {
+        return None;
+    }
+    let (l, r) = (x0.min(x1), x0.max(x1));
+    let (b, t) = (y0.min(y1), y0.max(y1));
+    (l < r && b < t).then_some((l, b, r, t))
+}
+
+fn lopdf_page_boxes(input: &str, page_number: u64) -> Option<(BoxRect, BoxRect)> {
+    let doc = Document::load(input).ok()?;
+    let page_num = u32::try_from(page_number).ok()?;
+    let &page_id = doc.get_pages().get(&page_num)?;
+    let mut page = doc.get_dictionary(page_id).ok()?;
+    let mut media_obj = None;
+    let mut crop_obj = None;
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(page_id);
+    for _ in 0..64 {
+        if media_obj.is_none() && page.get(b"MediaBox").is_ok() {
+            media_obj = page.get_deref(b"MediaBox", &doc).ok();
+        }
+        if crop_obj.is_none() && page.get(b"CropBox").is_ok() {
+            crop_obj = page.get_deref(b"CropBox", &doc).ok();
+        }
+        let Ok(parent) = page.get(b"Parent") else {
+            break;
+        };
+        let parent_id = parent.as_reference().ok()?;
+        if !seen.insert(parent_id) {
+            return None;
+        }
+        page = doc.get_dictionary(parent_id).ok()?;
+    }
+    let parse_box = |obj: &Object| -> Option<BoxRect> {
+        let [a, b, c, d] = obj.as_array().ok()?.as_slice() else {
+            return None;
+        };
+        let num = |o: &Object| match o {
+            Object::Integer(i) => Some(*i as f64),
+            Object::Real(f) => Some(f64::from(*f)),
+            _ => None,
+        };
+        normalize_rect([num(a)?, num(b)?, num(c)?, num(d)?])
+    };
+    let media = parse_box(media_obj?)?;
+    let visible = match crop_obj.and_then(parse_box) {
+        Some(c) => {
+            let (l, b, r, t) = (
+                media.0.max(c.0),
+                media.1.max(c.1),
+                media.2.min(c.2),
+                media.3.min(c.3),
+            );
+            if l < r && b < t { (l, b, r, t) } else { media }
+        }
+        None => media,
+    };
+    Some((media, visible))
+}
+
+fn pdfium_rect_to_box(rect: PdfRect) -> Option<BoxRect> {
+    normalize_rect([
+        f64::from(rect.left().value),
+        f64::from(rect.bottom().value),
+        f64::from(rect.right().value),
+        f64::from(rect.top().value),
+    ])
 }
 
 fn raster_geometry_supported<'a>(doc: &'a Document, mut page: &'a Dictionary) -> Option<()> {
@@ -730,13 +826,15 @@ fn process(library: &Path, request: &Value) -> Result<Value> {
     let bindings =
         Pdfium::bind_to_library(library).map_err(|_| Error("BACKEND_UNAVAILABLE", None))?;
     let pdfium = Pdfium::new(bindings);
-    let document = pdfium
-        .load_pdf_from_file(
-            request["input"]
-                .as_str()
-                .ok_or(Error("INVALID_REQUEST", None))?,
-            None,
-        )
+    process_with_pdfium(&pdfium, request)
+}
+
+fn process_with_pdfium(pdfium: &Pdfium, request: &Value) -> Result<Value> {
+    let input_path = request["input"]
+        .as_str()
+        .ok_or(Error("INVALID_REQUEST", None))?;
+    let mut document = pdfium
+        .load_pdf_from_file(input_path, None)
         .map_err(|_| Error("INVALID_PDF", None))?;
     if request["layered"] == true {
         return layered::rebuild(&document, request);
@@ -744,21 +842,21 @@ fn process(library: &Path, request: &Value) -> Result<Value> {
     if request.get("rasterize").and_then(Value::as_bool) == Some(true) {
         return rasterize(&document, request);
     }
-    let get_page = |number: u64| {
-        let index = number
+    let page_index = |number: u64| {
+        number
             .checked_sub(1)
             .and_then(|n| i32::try_from(n).ok())
-            .ok_or(Error("INVALID_REQUEST", None))?;
-        document
-            .pages()
-            .get(index)
-            .map_err(|_| Error("INVALID_REQUEST", None))
+            .ok_or(Error("INVALID_REQUEST", None))
     };
     if let Some(pages) = request["pages"].as_array() {
         let mut result = Vec::new();
         let mut budget = 0;
         for number in pages {
-            let page = get_page(number.as_u64().ok_or(Error("INVALID_REQUEST", None))?)?;
+            let idx = page_index(number.as_u64().ok_or(Error("INVALID_REQUEST", None))?)?;
+            let page = document
+                .pages()
+                .get(idx)
+                .map_err(|_| Error("INVALID_REQUEST", None))?;
             let text = page.text().map_err(|_| Error("INVALID_PDF", None))?;
             let mut spans = Vec::new();
             for segment in text.segments().iter() {
@@ -779,27 +877,130 @@ fn process(library: &Path, request: &Value) -> Result<Value> {
         }
         Ok(json!(result))
     } else {
-        let page = get_page(
-            request["page"]
-                .as_u64()
-                .ok_or(Error("INVALID_REQUEST", None))?,
-        )?;
+        let page_num = request["page"]
+            .as_u64()
+            .ok_or(Error("INVALID_REQUEST", None))?;
+        let idx = page_index(page_num)?;
         let dpi = request["dpi"]
             .as_u64()
             .filter(|n| (36..=300).contains(n))
             .ok_or(Error("INVALID_REQUEST", None))? as u32;
+        let include_annotations = request["includeAnnotations"].as_bool().unwrap_or(false);
+        let include_forms = request["includeForms"].as_bool().unwrap_or(false);
+        if let Some(crop_req) = request.get("crop") {
+            let req_left = crop_req["left"]
+                .as_f64()
+                .ok_or(Error("INVALID_REQUEST", None))?;
+            let req_bottom = crop_req["bottom"]
+                .as_f64()
+                .ok_or(Error("INVALID_REQUEST", None))?;
+            let req_right = crop_req["right"]
+                .as_f64()
+                .ok_or(Error("INVALID_REQUEST", None))?;
+            let req_top = crop_req["top"]
+                .as_f64()
+                .ok_or(Error("INVALID_REQUEST", None))?;
+            if ![req_left, req_bottom, req_right, req_top]
+                .iter()
+                .all(|n| n.is_finite())
+                || req_left >= req_right
+                || req_bottom >= req_top
+            {
+                return Err(Error(
+                    "INVALID_REQUEST",
+                    Some(
+                        "/crop: left must be less than right and bottom must be less than top"
+                            .into(),
+                    ),
+                ));
+            }
+            let (media, visible) = {
+                let page = document
+                    .pages()
+                    .get(idx)
+                    .map_err(|_| Error("INVALID_REQUEST", None))?;
+                lopdf_page_boxes(input_path, page_num)
+                    .or_else(|| {
+                        let m = page
+                            .boundaries()
+                            .media()
+                            .ok()
+                            .and_then(|b| pdfium_rect_to_box(b.bounds))?;
+                        let v = page
+                            .boundaries()
+                            .crop()
+                            .ok()
+                            .and_then(|b| pdfium_rect_to_box(b.bounds))
+                            .unwrap_or(m);
+                        Some((m, v))
+                    })
+                    .ok_or(Error("INVALID_PDF", None))?
+            };
+            let left = visible.0.max(req_left);
+            let bottom = visible.1.max(req_bottom);
+            let right = visible.2.min(req_right);
+            let top = visible.3.min(req_top);
+            if left >= right || bottom >= top {
+                return Err(Error(
+                    "INVALID_REQUEST",
+                    Some("crop rectangle lies outside the visible page bounds".into()),
+                ));
+            }
+            {
+                let mut page = document
+                    .pages_mut()
+                    .get(idx)
+                    .map_err(|_| Error("INVALID_REQUEST", None))?;
+                page.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
+                let media_rect = PdfRect::new_from_values(
+                    media.1 as f32,
+                    media.0 as f32,
+                    media.3 as f32,
+                    media.2 as f32,
+                );
+                let crop_rect =
+                    PdfRect::new_from_values(bottom as f32, left as f32, top as f32, right as f32);
+                page.boundaries_mut()
+                    .set_media(media_rect)
+                    .and_then(|()| page.boundaries_mut().set_crop(crop_rect))
+                    .map_err(|_| Error("INVALID_PDF", None))?;
+            }
+        }
+        let mut page = document
+            .pages_mut()
+            .get(idx)
+            .map_err(|_| Error("INVALID_REQUEST", None))?;
+        if include_annotations != include_forms {
+            page.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
+            let count = page.annotations().len();
+            for annot_idx in 0..count {
+                if let Ok(mut annot) = page.annotations_mut().get(annot_idx) {
+                    let is_widget = matches!(
+                        annot.annotation_type(),
+                        PdfPageAnnotationType::Widget | PdfPageAnnotationType::XfaWidget
+                    );
+                    if (is_widget && !include_forms) || (!is_widget && !include_annotations) {
+                        let _ = annot.set_is_hidden(true);
+                    }
+                }
+            }
+        }
         let pixels = dimensions(page.width().value, page.height().value, dpi)?;
-        page.render_with_config(&page_render_config(pixels))
-            .map_err(|_| Error("INVALID_PDF", None))?
-            .as_image()
-            .map_err(|_| Error("INTERNAL", None))?
-            .save_with_format(
-                request["output"]
-                    .as_str()
-                    .ok_or(Error("INVALID_REQUEST", None))?,
-                image::ImageFormat::Png,
-            )
-            .map_err(|_| Error("INTERNAL", None))?;
+        page.render_with_config(&page_render_config_with(
+            pixels,
+            include_annotations,
+            include_forms,
+        ))
+        .map_err(|_| Error("INVALID_PDF", None))?
+        .as_image()
+        .map_err(|_| Error("INTERNAL", None))?
+        .save_with_format(
+            request["output"]
+                .as_str()
+                .ok_or(Error("INVALID_REQUEST", None))?,
+            image::ImageFormat::Png,
+        )
+        .map_err(|_| Error("INTERNAL", None))?;
         Ok(Value::Null)
     }
 }
@@ -818,7 +1019,7 @@ pub fn worker() -> i32 {
     })();
     let (value, code) = match result {
         Ok(value) => (value, 0),
-        Err(error) => (json!({"error":error.0}), 1),
+        Err(error) => (json!({"error": error.0, "detail": error.1}), 1),
     };
     if serde_json::to_writer(std::io::stdout().lock(), &value).is_err() {
         return 1;
@@ -905,5 +1106,246 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn inherited_page_boxes_and_render_controls_work() {
+        use lopdf::{Dictionary, Document, Object, Stream};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let pdf_path = tmp.path().join("annot-widget.pdf");
+
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+
+        let red_ap_id = doc.add_object(Stream::new(
+            Dictionary::from_iter(vec![
+                (b"Type".to_vec(), Object::Name(b"XObject".to_vec())),
+                (b"Subtype".to_vec(), Object::Name(b"Form".to_vec())),
+                (
+                    b"BBox".to_vec(),
+                    Object::Array(vec![0.into(), 0.into(), 80.into(), 80.into()]),
+                ),
+            ]),
+            b"1 0 0 rg 0 0 80 80 re f\n".to_vec(),
+        ));
+        let blue_ap_id = doc.add_object(Stream::new(
+            Dictionary::from_iter(vec![
+                (b"Type".to_vec(), Object::Name(b"XObject".to_vec())),
+                (b"Subtype".to_vec(), Object::Name(b"Form".to_vec())),
+                (
+                    b"BBox".to_vec(),
+                    Object::Array(vec![0.into(), 0.into(), 80.into(), 80.into()]),
+                ),
+            ]),
+            b"0 0 1 rg 0 0 80 80 re f\n".to_vec(),
+        ));
+        let square_annot_id = doc.add_object(Dictionary::from_iter(vec![
+            (b"Type".to_vec(), Object::Name(b"Annot".to_vec())),
+            (b"Subtype".to_vec(), Object::Name(b"Square".to_vec())),
+            (
+                b"Rect".to_vec(),
+                Object::Array(vec![10.into(), 10.into(), 90.into(), 90.into()]),
+            ),
+            (b"F".to_vec(), Object::Integer(4)),
+            (
+                b"AP".to_vec(),
+                Object::Dictionary(Dictionary::from_iter(vec![(
+                    b"N".to_vec(),
+                    Object::Reference(red_ap_id),
+                )])),
+            ),
+        ]));
+        let widget_annot_id = doc.add_object(Dictionary::from_iter(vec![
+            (b"Type".to_vec(), Object::Name(b"Annot".to_vec())),
+            (b"Subtype".to_vec(), Object::Name(b"Widget".to_vec())),
+            (b"FT".to_vec(), Object::Name(b"Tx".to_vec())),
+            (
+                b"T".to_vec(),
+                Object::String(b"field1".to_vec(), lopdf::StringFormat::Literal),
+            ),
+            (
+                b"Rect".to_vec(),
+                Object::Array(vec![110.into(), 110.into(), 190.into(), 190.into()]),
+            ),
+            (b"F".to_vec(), Object::Integer(4)),
+            (
+                b"AP".to_vec(),
+                Object::Dictionary(Dictionary::from_iter(vec![(
+                    b"N".to_vec(),
+                    Object::Reference(blue_ap_id),
+                )])),
+            ),
+        ]));
+        let content_id = doc.add_object(Stream::new(Dictionary::new(), Vec::new()));
+        let page1_id = doc.add_object(Dictionary::from_iter(vec![
+            (b"Type".to_vec(), Object::Name(b"Page".to_vec())),
+            (b"Parent".to_vec(), Object::Reference(pages_id)),
+            (
+                b"CropBox".to_vec(),
+                Object::Array(vec![0.into(), 0.into(), 200.into(), 200.into()]),
+            ),
+            (b"Contents".to_vec(), Object::Reference(content_id)),
+            (
+                b"Annots".to_vec(),
+                Object::Array(vec![
+                    Object::Reference(square_annot_id),
+                    Object::Reference(widget_annot_id),
+                ]),
+            ),
+        ]));
+        let page2_id = doc.add_object(Dictionary::from_iter(vec![
+            (b"Type".to_vec(), Object::Name(b"Page".to_vec())),
+            (b"Parent".to_vec(), Object::Reference(pages_id)),
+            (
+                b"MediaBox".to_vec(),
+                Object::Array(vec![0.into(), 0.into(), 9000.into(), 9000.into()]),
+            ),
+            (b"Contents".to_vec(), Object::Reference(content_id)),
+        ]));
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(Dictionary::from_iter(vec![
+                (b"Type".to_vec(), Object::Name(b"Pages".to_vec())),
+                (
+                    b"MediaBox".to_vec(),
+                    Object::Array(vec![(-20).into(), (-20).into(), 220.into(), 220.into()]),
+                ),
+                (
+                    b"Kids".to_vec(),
+                    Object::Array(vec![
+                        Object::Reference(page1_id),
+                        Object::Reference(page2_id),
+                    ]),
+                ),
+                (b"Count".to_vec(), Object::Integer(2)),
+            ])),
+        );
+        let catalog_id = doc.add_object(Dictionary::from_iter(vec![
+            (b"Type".to_vec(), Object::Name(b"Catalog".to_vec())),
+            (b"Pages".to_vec(), Object::Reference(pages_id)),
+            (
+                b"AcroForm".to_vec(),
+                Object::Dictionary(Dictionary::from_iter(vec![(
+                    b"Fields".to_vec(),
+                    Object::Array(vec![Object::Reference(widget_annot_id)]),
+                )])),
+            ),
+        ]));
+        doc.trailer.set("Root", catalog_id);
+        doc.save(&pdf_path).unwrap();
+
+        // Inherited MediaBox (-20,-20,220,220) intersected with child CropBox (0,0,200,200).
+        let (media, visible) = lopdf_page_boxes(pdf_path.to_str().unwrap(), 1).unwrap();
+        assert_eq!(media, (-20.0, -20.0, 220.0, 220.0));
+        assert_eq!(visible, (0.0, 0.0, 200.0, 200.0));
+
+        // Exercise real PDFium pixel isolation & cropping whenever pinned PDFium is present.
+        let lib = std::env::var_os("ANPDF_PDFIUM_LIB")
+            .map(PathBuf::from)
+            .or_else(|| {
+                let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+                let record = root.join("build/work/pdfium-path");
+                std::fs::read_to_string(record).ok().map(|s| {
+                    let p = Path::new(s.trim());
+                    if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        root.join(p)
+                    }
+                })
+            })
+            .and_then(|p| p.canonicalize().ok())
+            .filter(|p| p.is_file());
+        let Some(lib) = lib else {
+            return;
+        };
+        let pdfium = Pdfium::new(Pdfium::bind_to_library(&lib).unwrap());
+
+        for (inc_ann, inc_frm, expect_red, expect_blue) in [
+            (false, false, false, false),
+            (true, false, true, false),
+            (false, true, false, true),
+            (true, true, true, true),
+        ] {
+            let out_png = tmp.path().join(format!("r-{inc_ann}-{inc_frm}.png"));
+            process_with_pdfium(
+                &pdfium,
+                &json!({
+                    "input": pdf_path.to_str().unwrap(),
+                    "page": 1,
+                    "dpi": 72,
+                    "includeAnnotations": inc_ann,
+                    "includeForms": inc_frm,
+                    "output": out_png.to_str().unwrap(),
+                }),
+            )
+            .unwrap();
+            let img = image::open(&out_png).unwrap().to_rgba8();
+            assert_eq!(img.dimensions(), (200, 200));
+            // PDF (50, 50) -> PNG x=50, y=200-50=150 (Square red).
+            let sq = img.get_pixel(50, 150);
+            // PDF (150, 150) -> PNG x=150, y=200-150=50 (Widget blue).
+            let wg = img.get_pixel(150, 50);
+            assert_eq!(
+                sq[0] > 200 && sq[1] < 50,
+                expect_red,
+                "ann={inc_ann} frm={inc_frm} sq={sq:?}"
+            );
+            assert_eq!(
+                wg[2] > 200 && wg[0] < 50,
+                expect_blue,
+                "ann={inc_ann} frm={inc_frm} wg={wg:?}"
+            );
+        }
+
+        // Crop red Square only -> 80x80 red PNG.
+        let crop_png = tmp.path().join("crop.png");
+        process_with_pdfium(
+            &pdfium,
+            &json!({
+                "input": pdf_path.to_str().unwrap(),
+                "page": 1,
+                "dpi": 72,
+                "includeAnnotations": true,
+                "crop": {"left": 10.0, "bottom": 10.0, "right": 90.0, "top": 90.0},
+                "output": crop_png.to_str().unwrap(),
+            }),
+        )
+        .unwrap();
+        let cropped = image::open(&crop_png).unwrap().to_rgba8();
+        assert_eq!(cropped.dimensions(), (80, 80));
+        let center = cropped.get_pixel(40, 40);
+        assert!(center[0] > 200 && center[1] < 50, "{center:?}");
+
+        // Crop a 9000x9000 oversized page to 100x100 -> succeeds without LIMIT_EXCEEDED.
+        let huge_crop_png = tmp.path().join("huge-crop.png");
+        process_with_pdfium(
+            &pdfium,
+            &json!({
+                "input": pdf_path.to_str().unwrap(),
+                "page": 2,
+                "dpi": 72,
+                "crop": {"left": 0.0, "bottom": 0.0, "right": 100.0, "top": 100.0},
+                "output": huge_crop_png.to_str().unwrap(),
+            }),
+        )
+        .unwrap();
+        let huge_cropped = image::open(&huge_crop_png).unwrap();
+        assert_eq!((huge_cropped.width(), huge_cropped.height()), (100, 100));
+
+        // Out-of-bounds crop fails with INVALID_REQUEST.
+        let err = process_with_pdfium(
+            &pdfium,
+            &json!({
+                "input": pdf_path.to_str().unwrap(),
+                "page": 1,
+                "dpi": 72,
+                "crop": {"left": 250.0, "bottom": 250.0, "right": 300.0, "top": 300.0},
+                "output": tmp.path().join("oob.png").to_str().unwrap(),
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err.0, "INVALID_REQUEST");
     }
 }

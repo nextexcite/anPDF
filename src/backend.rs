@@ -100,6 +100,9 @@ pub fn compress_deadline_targeted(input_bytes: u64, targeted: bool) -> Duration 
 }
 const MAX_JSON_OBJECTS: usize = 200_000;
 const MAX_WALK_NODES: usize = 2_000_000;
+pub const MAX_OUTLINE_ITEMS: usize = 1_000;
+pub const MAX_OUTLINE_DEPTH: usize = 32;
+const MAX_OUTLINE_TITLE_BYTES: usize = 4_096;
 
 #[cfg(target_os = "macos")]
 pub(crate) fn child_rss_exceeded(pid: i32, limit: u64) -> bool {
@@ -292,14 +295,30 @@ pub trait ExtractTextBackend: Send + Sync {
     ) -> Result<(Vec<Value>, Vec<Value>)>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Crop {
+    pub left: f64,
+    pub bottom: f64,
+    pub right: f64,
+    pub top: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RenderSpec {
+    pub page: u64,
+    pub dpi: u32,
+    pub include_annotations: bool,
+    pub include_forms: bool,
+    pub crop: Option<Crop>,
+}
+
 /// Write a PNG at the private staging path and return warnings, not a workspace path.
 /// Enforce dimensions before allocating pixels; finish any worker before returning.
 pub trait RenderPageBackend: Send + Sync {
     fn render_page(
         &self,
         input: &Path,
-        page: u64,
-        dpi: u32,
+        spec: &RenderSpec,
         output: &Path,
         control: &Control,
     ) -> Result<Vec<Value>>;
@@ -697,6 +716,19 @@ fn sig(v: &Value) -> Result<bool> {
 fn resolve_obj<'a>(objs: &'a Value, r: &str) -> Option<&'a Value> {
     objs.get(format!("obj:{r}")).and_then(|o| o.get("value"))
 }
+fn resolve_dict<'a>(objs: &'a Value, v: &'a Value) -> Option<&'a Value> {
+    match v {
+        Value::Object(_) => Some(v),
+        Value::String(r) => objs
+            .get(format!("obj:{r}"))
+            .and_then(|o| {
+                o.get("value")
+                    .or_else(|| o.get("stream").and_then(|s| s.get("dict")))
+            })
+            .filter(|d| d.is_object()),
+        _ => None,
+    }
+}
 fn inherited_attr<'a>(objs: &'a Value, start: &'a Value, key: &str) -> Option<&'a Value> {
     let mut cur = Some(start);
     let mut seen = Vec::new();
@@ -724,6 +756,17 @@ fn qpdf_text(v: &Value) -> Option<String> {
         Some(s.to_string())
     }
 }
+fn bounded_utf8(mut s: String, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    s
+}
 fn extract_metadata(objs: &Value) -> Value {
     let mut map = serde_json::Map::new();
     let info = match objs
@@ -740,8 +783,11 @@ fn extract_metadata(objs: &Value) -> Value {
             ("/Title", "title"),
             ("/Author", "author"),
             ("/Subject", "subject"),
+            ("/Keywords", "keywords"),
             ("/Creator", "creator"),
             ("/Producer", "producer"),
+            ("/CreationDate", "creationDate"),
+            ("/ModDate", "modDate"),
         ] {
             if let Some(text) = info.get(pdf_key).and_then(qpdf_text) {
                 map.insert(json_key.to_string(), Value::String(text));
@@ -749,6 +795,136 @@ fn extract_metadata(objs: &Value) -> Value {
         }
     }
     Value::Object(map)
+}
+fn extract_outline(outlines: &Value, pages: &Value) -> Result<(Vec<Value>, bool)> {
+    let Some(roots) = outlines.as_array() else {
+        return Ok((Vec::new(), false));
+    };
+    let page_count = pages.as_array().map_or(0, Vec::len) as u64;
+    let mut page_by_obj = std::collections::HashMap::new();
+    if let Some(arr) = pages.as_array() {
+        for (idx, p) in arr.iter().enumerate() {
+            if let Some(obj) = p["object"].as_str() {
+                let pos = p["pageposfrom1"].as_u64().unwrap_or((idx + 1) as u64);
+                if (1..=2000).contains(&pos) {
+                    page_by_obj.insert(obj, pos);
+                }
+            }
+        }
+    }
+    let mut items = Vec::new();
+    let mut truncated = false;
+    let mut stack: Vec<(usize, &Value)> = roots.iter().rev().map(|n| (1usize, n)).collect();
+    let mut visited = 0usize;
+    while let Some((level, node)) = stack.pop() {
+        visited += 1;
+        if visited > MAX_WALK_NODES {
+            return Err(Error("LIMIT_EXCEEDED", None));
+        }
+        if level > MAX_OUTLINE_DEPTH {
+            truncated = true;
+            continue;
+        }
+        if items.len() >= MAX_OUTLINE_ITEMS {
+            truncated = true;
+            break;
+        }
+        let title = bounded_utf8(
+            node.get("title").and_then(qpdf_text).unwrap_or_default(),
+            MAX_OUTLINE_TITLE_BYTES,
+        );
+        let page = node["destpageposfrom1"]
+            .as_u64()
+            .or_else(|| {
+                node.get("dest")
+                    .and_then(Value::as_array)
+                    .and_then(|d| d.first())
+                    .and_then(Value::as_str)
+                    .and_then(|r| page_by_obj.get(r).copied())
+            })
+            .filter(|&p| p >= 1 && p <= page_count && p <= 2000);
+        let mut entry = serde_json::Map::new();
+        entry.insert("title".into(), Value::String(title));
+        entry.insert("level".into(), json!(level));
+        if let Some(p) = page {
+            entry.insert("page".into(), json!(p));
+        }
+        items.push(Value::Object(entry));
+        if let Some(kids) = node.get("kids").and_then(Value::as_array)
+            && !kids.is_empty()
+        {
+            if level + 1 > MAX_OUTLINE_DEPTH {
+                truncated = true;
+            } else {
+                for kid in kids.iter().rev() {
+                    stack.push((level + 1, kid));
+                }
+            }
+        }
+    }
+    Ok((items, truncated))
+}
+fn page_resource_counts(page: &Value, dict: &Value, objs: &Value) -> Option<(usize, usize)> {
+    let mut fonts = std::collections::BTreeSet::new();
+    let mut images = std::collections::BTreeSet::new();
+    if let Some(page_images) = page["images"].as_array() {
+        for (idx, img) in page_images.iter().enumerate() {
+            if let Some(obj_ref) = img["object"].as_str() {
+                images.insert(format!("obj:{obj_ref}"));
+            } else {
+                images.insert(format!("page-img:{idx}"));
+            }
+        }
+    }
+    let Some(res_val) = inherited_attr(objs, dict, "/Resources") else {
+        return Some((0, images.len()));
+    };
+    let res_dict = resolve_dict(objs, res_val)?;
+    let mut queue = vec![("page".to_string(), res_dict)];
+    let mut visited_forms = std::collections::HashSet::new();
+    while let Some((scope, rdict)) = queue.pop() {
+        if let Some(font_entry) = rdict.get("/Font")
+            && let Some(font_map) = resolve_dict(objs, font_entry).and_then(Value::as_object)
+        {
+            for (name, fval) in font_map {
+                if let Some(fref) = fval.as_str() {
+                    fonts.insert(format!("obj:{fref}"));
+                } else if fval.is_object() {
+                    fonts.insert(format!("inline:{scope}:{name}"));
+                }
+            }
+        }
+        if let Some(xobj_entry) = rdict.get("/XObject")
+            && let Some(xobj_map) = resolve_dict(objs, xobj_entry).and_then(Value::as_object)
+        {
+            for (name, xval) in xobj_map {
+                let Some(xd) = resolve_dict(objs, xval) else {
+                    continue;
+                };
+                let subtype = xd.get("/Subtype").and_then(Value::as_str);
+                if subtype == Some("/Image") || xd.get("/ImageMask") == Some(&Value::Bool(true)) {
+                    if let Some(xref) = xval.as_str() {
+                        images.insert(format!("obj:{xref}"));
+                    } else {
+                        images.insert(format!("inline:{scope}:{name}"));
+                    }
+                } else if subtype == Some("/Form") {
+                    let form_key = xval
+                        .as_str()
+                        .map(|r| format!("obj:{r}"))
+                        .unwrap_or_else(|| format!("inline:{scope}:{name}"));
+                    if visited_forms.len() < 64
+                        && visited_forms.insert(form_key.clone())
+                        && let Some(sub_res) =
+                            xd.get("/Resources").and_then(|r| resolve_dict(objs, r))
+                    {
+                        queue.push((form_key, sub_res));
+                    }
+                }
+            }
+        }
+    }
+    Some((fonts.len(), images.len()))
 }
 fn extract_pages(v: &Value, objs: &Value) -> Vec<Value> {
     let Some(pages) = v["pages"].as_array() else {
@@ -769,6 +945,10 @@ fn extract_pages(v: &Value, objs: &Value) -> Vec<Value> {
                     "annotationCount".into(),
                     json!(annots.and_then(Value::as_array).map_or(0, Vec::len)),
                 );
+            }
+            if let Some((font_count, image_count)) = page_resource_counts(page, dict, objs) {
+                entry.insert("fontCount".into(), json!(font_count));
+                entry.insert("imageCount".into(), json!(image_count));
             }
         }
         let rot = dict
@@ -869,30 +1049,31 @@ fn inspect_json(v: &Value, warn_code: i32) -> Result<(Value, Vec<Value>)> {
         "unknown"
     };
     let has_outline = v["outlines"].as_array().is_some_and(|a| !a.is_empty());
+    let (outline, outline_truncated) = extract_outline(&v["outlines"], &v["pages"])?;
     let has_attachments = v["attachments"].as_object().is_some_and(|m| !m.is_empty());
     let metadata = extract_metadata(objs);
     let page_infos = extract_pages(v, objs);
     let warnings = warning(warn_code);
-    Ok((
-        json!({
-            "pageCount": pages,
-            "pdfVersion": pdf_version,
-            "structuralStatus": if warnings.is_empty() { "valid" } else { "warnings" },
-            "encrypted": v["encrypt"]["encrypted"].as_bool() == Some(true),
-            "forms": forms,
-            "signatures": signatures,
-            "signatureValidity": "notChecked",
-            "actions": actions,
-            "hasOutline": has_outline,
-            "hasAttachments": has_attachments,
-            "metadata": metadata,
-            "pages": page_infos,
-            // Backend-private signal consumed and removed by the dispatcher
-            // before contract validation/output.
-            "_tagged": tagged_document(&v["qpdf"]),
-        }),
-        warnings,
-    ))
+    let mut report = json!({
+        "pageCount": pages,
+        "pdfVersion": pdf_version,
+        "structuralStatus": if warnings.is_empty() { "valid" } else { "warnings" },
+        "encrypted": v["encrypt"]["encrypted"].as_bool() == Some(true),
+        "tagged": tagged_document(&v["qpdf"]),
+        "forms": forms,
+        "signatures": signatures,
+        "signatureValidity": "notChecked",
+        "actions": actions,
+        "hasOutline": has_outline,
+        "outline": outline,
+        "hasAttachments": has_attachments,
+        "metadata": metadata,
+        "pages": page_infos,
+    });
+    if outline_truncated {
+        report["outlineTruncated"] = json!(true);
+    }
+    Ok((report, warnings))
 }
 impl Backend for Qpdf {
     fn inspect(
@@ -1216,19 +1397,29 @@ mod tests {
 
     #[test]
     fn annotation_counts_resolve_arrays_and_leave_unknown_unreported() {
-        let v = json!({"pages":[{"object":"1 0 R"},{"object":"2 0 R"},{"object":"3 0 R"},{"object":"4 0 R"}]});
+        let v = json!({"pages":[{"object":"1 0 R"},{"object":"2 0 R"},{"object":"3 0 R"},{"object":"4 0 R"},{"object":"5 0 R"}]});
         let objs = json!({
             "obj:1 0 R":{"value":{"/Annots":["8 0 R","9 0 R"]}},
             "obj:2 0 R":{"value":{"/Annots":"7 0 R"}},
-            "obj:3 0 R":{"value":{"/Annots":false}},
+            "obj:3 0 R":{"value":{"/Annots":false,"/Resources":false}},
             "obj:4 0 R":{"value":{}},
-            "obj:7 0 R":{"value":["9 0 R"]}
+            "obj:5 0 R":{"value":{"/Resources":{"/XObject":{"/Fm1":"10 0 R"}}}},
+            "obj:7 0 R":{"value":["9 0 R"]},
+            "obj:10 0 R":{"stream":{"dict":{"/Subtype":"/Form","/Resources":{"/Font":{"/F1":"11 0 R"},"/XObject":{"/Im1":"12 0 R","/Self":"10 0 R"}}}}},
+            "obj:11 0 R":{"value":{"/Type":"/Font","/Subtype":"/Type1"}},
+            "obj:12 0 R":{"stream":{"dict":{"/Subtype":"/Image","/Width":10,"/Height":10}}}
         });
         let pages = extract_pages(&v, &objs);
         assert_eq!(pages[0]["annotationCount"], 2);
+        assert_eq!(pages[0]["fontCount"], 0);
+        assert_eq!(pages[0]["imageCount"], 0);
         assert_eq!(pages[1]["annotationCount"], 1);
         assert!(pages[2].get("annotationCount").is_none());
+        assert!(pages[2].get("fontCount").is_none());
+        assert!(pages[2].get("imageCount").is_none());
         assert_eq!(pages[3]["annotationCount"], 0);
+        assert_eq!(pages[4]["fontCount"], 1);
+        assert_eq!(pages[4]["imageCount"], 1);
     }
 
     #[test]
@@ -1236,15 +1427,16 @@ mod tests {
         let v = json!({
             "pages": [
                 {"object": "3 0 R", "pageposfrom1": 1, "label": "i"},
-                {"object": "4 0 R", "pageposfrom1": 2, "label": null}
+                {"object": "4 0 R", "pageposfrom1": 2, "label": null, "images": [{"object": "6 0 R"}]}
             ],
             "qpdf": [
                 {"pdfversion": "1.7"},
                 {
-                    "obj:2 0 R": {"value": {"/Type": "/Pages", "/MediaBox": [0, 0, 612, 792], "/Rotate": -90}},
+                    "obj:2 0 R": {"value": {"/Type": "/Pages", "/MediaBox": [0, 0, 612, 792], "/Rotate": -90, "/Resources": {"/Font": {"/F1": {"/Type": "/Font"}}}}},
                     "obj:3 0 R": {"value": {"/Type": "/Page", "/Parent": "2 0 R"}},
-                    "obj:4 0 R": {"value": {"/Type": "/Page", "/Parent": "2 0 R", "/MediaBox": [10, 20, 310, 420], "/Rotate": 180}},
-                    "obj:5 0 R": {"value": {"/Title": "u:Report", "/Author": "u:Alice", "/Subject": "b:deadbeef", "/Producer": "anPDF"}},
+                    "obj:4 0 R": {"value": {"/Type": "/Page", "/Parent": "2 0 R", "/MediaBox": [10, 20, 310, 420], "/Rotate": 180, "/Resources": {"/XObject": {"/Im1": "6 0 R"}}}},
+                    "obj:5 0 R": {"value": {"/Title": "u:Report", "/Author": "u:Alice", "/Subject": "b:deadbeef", "/Keywords": "u:pdf, local", "/Producer": "anPDF", "/CreationDate": "u:D:20260101000000Z", "/ModDate": "u:D:20260102000000Z"}},
+                    "obj:6 0 R": {"stream": {"dict": {"/Subtype": "/Image"}}},
                     "trailer": {"value": {"/Info": "5 0 R"}}
                 }
             ]
@@ -1252,15 +1444,63 @@ mod tests {
         let objs = &v["qpdf"][1];
         assert_eq!(
             extract_metadata(objs),
-            json!({"title": "Report", "author": "Alice", "producer": "anPDF"})
+            json!({
+                "title": "Report",
+                "author": "Alice",
+                "keywords": "pdf, local",
+                "producer": "anPDF",
+                "creationDate": "D:20260101000000Z",
+                "modDate": "D:20260102000000Z"
+            })
         );
         assert_eq!(
             extract_pages(&v, objs),
             vec![
-                json!({"pageNumber": 1, "rotation": 270, "widthPoints": 612.0, "heightPoints": 792.0, "label": "i", "annotationCount":0}),
-                json!({"pageNumber": 2, "rotation": 180, "widthPoints": 300.0, "heightPoints": 400.0, "annotationCount":0})
+                json!({"pageNumber": 1, "rotation": 270, "widthPoints": 612.0, "heightPoints": 792.0, "label": "i", "annotationCount": 0, "fontCount": 1, "imageCount": 0}),
+                json!({"pageNumber": 2, "rotation": 180, "widthPoints": 300.0, "heightPoints": 400.0, "annotationCount": 0, "fontCount": 0, "imageCount": 1})
             ]
         );
+    }
+
+    #[test]
+    fn outline_normalization_and_bounds() {
+        use super::{MAX_OUTLINE_DEPTH, MAX_OUTLINE_ITEMS, extract_outline};
+        let pages =
+            json!([{"object": "3 0 R", "pageposfrom1": 1}, {"object": "4 0 R", "pageposfrom1": 2}]);
+        let outlines = json!([
+            {
+                "title": "Part 1",
+                "destpageposfrom1": 1,
+                "kids": [
+                    {"title": "Section 1.1", "dest": ["4 0 R", "/Fit"], "destpageposfrom1": null, "kids": []},
+                    {"title": "External", "dest": null, "destpageposfrom1": null, "kids": []}
+                ]
+            }
+        ]);
+        let (items, truncated) = extract_outline(&outlines, &pages).unwrap();
+        assert!(!truncated);
+        assert_eq!(
+            items,
+            vec![
+                json!({"title": "Part 1", "level": 1, "page": 1}),
+                json!({"title": "Section 1.1", "level": 2, "page": 2}),
+                json!({"title": "External", "level": 2}),
+            ]
+        );
+        let many: Vec<Value> = (0..=MAX_OUTLINE_ITEMS)
+            .map(|i| json!({"title": format!("Item {i}"), "destpageposfrom1": 1, "kids": []}))
+            .collect();
+        let (capped, truncated) = extract_outline(&Value::Array(many), &pages).unwrap();
+        assert!(truncated);
+        assert_eq!(capped.len(), MAX_OUTLINE_ITEMS);
+
+        let mut deep = json!({"title": "leaf", "destpageposfrom1": 1, "kids": []});
+        for d in (1..=MAX_OUTLINE_DEPTH).rev() {
+            deep = json!({"title": format!("d{d}"), "destpageposfrom1": 1, "kids": [deep]});
+        }
+        let (deep_items, deep_trunc) = extract_outline(&json!([deep]), &pages).unwrap();
+        assert!(deep_trunc);
+        assert_eq!(deep_items.len(), MAX_OUTLINE_DEPTH);
     }
 
     #[test]
@@ -1271,7 +1511,9 @@ mod tests {
         });
         assert_eq!(
             extract_pages(&v, &v["qpdf"][1]),
-            vec![json!({"pageNumber": 1, "rotation": 0, "annotationCount":0})]
+            vec![
+                json!({"pageNumber": 1, "rotation": 0, "annotationCount": 0, "fontCount": 0, "imageCount": 0})
+            ]
         );
     }
 
@@ -1295,9 +1537,11 @@ mod tests {
             ]
         });
         let (res, _) = inspect_json(&huge_box, 0).unwrap();
+        assert_eq!(res["tagged"], false);
+        assert_eq!(res["outline"], json!([]));
         assert_eq!(
             res["pages"],
-            json!([{"pageNumber": 1, "rotation": 0, "annotationCount":0}])
+            json!([{"pageNumber": 1, "rotation": 0, "annotationCount": 0, "fontCount": 0, "imageCount": 0}])
         );
 
         let mut objs = serde_json::Map::new();

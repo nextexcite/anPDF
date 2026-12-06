@@ -138,14 +138,18 @@ impl Dispatcher {
                 "This MCP session permits output only from {allowed}"
             )));
         }
-        // Only decryptPdf opens an encrypted input; the contract already
-        // bound `password` to its UTF-8 127-byte specification maximum.
-        let open_password = match plan.job {
+        // Read-only operations (inspectPdf, extractText, renderPage) and
+        // decryptPdf may supply `password` to open an encrypted input; the
+        // contract already bound it to the UTF-8 127-byte specification limit.
+        let open_password = match &plan.job {
             Job::Decrypt => Some(
                 request["password"]
                     .as_str()
                     .ok_or(Error("INVALID_REQUEST", None))?,
             ),
+            Job::Inspect | Job::ExtractText { .. } | Job::RenderPage { .. } => {
+                request.get("password").and_then(Value::as_str)
+            }
             _ => None,
         };
         let specs = if id == "mergePdf" {
@@ -344,19 +348,41 @@ impl Dispatcher {
                 format!("checking structure of input {} of {}", n + 1, total_inputs),
                 Some((n as u64 + 1, total_inputs)),
             );
-            let (mut report, mut w) =
-                plan.structural
-                    .inspect(&path, open_password, control, deep)?;
-            if matches!(plan.job, Job::Inspect) && !deep {
-                w.push(json!({"code":"STREAM_DECODE_UNCHECKED","message":"Stream payloads were parsed but not decoded; set deepCheck to true for complete qpdf structural validation."}));
+            let (mut report, mut w) = match plan.structural.inspect(
+                &path,
+                open_password,
+                control,
+                deep,
+            ) {
+                Err(Error("ENCRYPTED_UNSUPPORTED", None))
+                    if open_password.is_none()
+                        && matches!(
+                            plan.job,
+                            Job::Inspect | Job::ExtractText { .. } | Job::RenderPage { .. }
+                        ) =>
+                {
+                    return Err(Error(
+                        "ENCRYPTED_UNSUPPORTED",
+                        Some(
+                            "supply password (CLI: --password-file or --prompt-password) to open this encrypted PDF, or use decryptPdf"
+                                .into(),
+                        ),
+                    ));
+                }
+                other => other?,
+            };
+            if matches!(plan.job, Job::Inspect) {
+                if !deep {
+                    w.push(json!({"code":"STREAM_DECODE_UNCHECKED","message":"Stream payloads were parsed but not decoded; set deepCheck to true for complete qpdf structural validation."}));
+                }
+                if report["outlineTruncated"] == true {
+                    w.push(json!({"code":"OUTLINE_TRUNCATED","message":"Document outline exceeded the 1000-entry or 32-level inspection bound; only the prefix in document order is included."}));
+                }
             }
             if !report.is_object() {
                 return Err(Error("INTERNAL", None));
             }
-            tagged_inputs.push(report["_tagged"] == true);
-            if let Some(map) = report.as_object_mut() {
-                map.remove("_tagged");
-            }
+            tagged_inputs.push(report["tagged"] == true);
             report["sha256"] = json!(input.hash);
             report["bytes"] = json!(input.bytes);
             // Validate every backend report before trusting counts or preservation flags.
@@ -378,7 +404,9 @@ impl Dispatcher {
                             Some("decryptPdf requires an encrypted input".into()),
                         ));
                     }
-                } else if report["encrypted"] == true {
+                } else if report["encrypted"] == true
+                    && !matches!(plan.job, Job::ExtractText { .. } | Job::RenderPage { .. })
+                {
                     // encryptPdf also rejects encrypted input, reaching this
                     // gate only via ENCRYPTED_UNSUPPORTED at inspect anyway.
                     return Err(Error("ENCRYPTED_UNSUPPORTED", None));
@@ -406,6 +434,14 @@ impl Dispatcher {
             reports.push(report);
             paths.push(path);
         }
+        struct StagedUnlock(Option<PathBuf>);
+        impl Drop for StagedUnlock {
+            fn drop(&mut self) {
+                if let Some(p) = &self.0 {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
         match plan.job {
             Job::ExtractText {
                 engine,
@@ -416,13 +452,29 @@ impl Dispatcher {
                     return Err(Error("INVALID_REQUEST", None));
                 }
                 control.check()?;
+                let (content_input, _unlock_guard) = if reports[0]["encrypted"] == true {
+                    let password = open_password.ok_or(Error("ENCRYPTED_UNSUPPORTED", None))?;
+                    let unlocked = staging.path().join("unlocked-0.pdf");
+                    control.report(
+                        "decrypt",
+                        "unlocking encrypted input in private staging",
+                        None,
+                    );
+                    warnings.extend(
+                        plan.structural
+                            .decrypt(&paths[0], &unlocked, password, control)?,
+                    );
+                    (unlocked.clone(), StagedUnlock(Some(unlocked)))
+                } else {
+                    (paths[0].clone(), StagedUnlock(None))
+                };
                 control.report(
                     "extract-text",
                     format!("extracting text from {} page(s)", pages.len()),
                     None,
                 );
                 let (extracted, provider_warnings) =
-                    backend.extract_text(&paths[0], &pages, control)?;
+                    backend.extract_text(&content_input, &pages, control)?;
                 warnings.extend(provider_warnings);
                 dedupe_warnings(&mut warnings);
                 let value = content::text_envelope(engine, &pages, extracted, warnings)?;
@@ -433,23 +485,38 @@ impl Dispatcher {
             Job::RenderPage {
                 engine,
                 backend,
-                page,
-                dpi,
+                spec,
             } => {
-                if page > total_pages {
+                if spec.page > total_pages {
                     return Err(Error("INVALID_REQUEST", None));
                 }
                 control.check()?;
+                let (content_input, _unlock_guard) = if reports[0]["encrypted"] == true {
+                    let password = open_password.ok_or(Error("ENCRYPTED_UNSUPPORTED", None))?;
+                    let unlocked = staging.path().join("unlocked-0.pdf");
+                    control.report(
+                        "decrypt",
+                        "unlocking encrypted input in private staging",
+                        None,
+                    );
+                    warnings.extend(
+                        plan.structural
+                            .decrypt(&paths[0], &unlocked, password, control)?,
+                    );
+                    (unlocked.clone(), StagedUnlock(Some(unlocked)))
+                } else {
+                    (paths[0].clone(), StagedUnlock(None))
+                };
                 control.report(
                     "render",
-                    format!("rendering page {page} at {dpi} dpi"),
+                    format!("rendering page {} at {} dpi", spec.page, spec.dpi),
                     None,
                 );
                 let out = staging.path().join("output.png");
-                warnings.extend(backend.render_page(&paths[0], page, dpi, &out, control)?);
+                warnings.extend(backend.render_page(&content_input, &spec, &out, control)?);
                 let (mut png, info) = content::read_png(&out)?;
                 let result = json!({
-                    "engine":engine, "page":page, "dpi":dpi, "mediaType":"image/png",
+                    "engine":engine, "page":spec.page, "dpi":spec.dpi, "mediaType":"image/png",
                     "path":request["output"]["path"], "sha256":filesystem::hash(&mut png)?,
                     "bytes":info.bytes, "width":info.width, "height":info.height,
                 });

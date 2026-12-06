@@ -36,7 +36,7 @@ The last command writes a new file **only if lossless compression meets the limi
 
 | I want to… | CLI command | MCP operation |
 | --- | --- | --- |
-| Check structure; optionally decode streams | `inspect` (`validate` is an alias; add `--deep-check` for streams) | `inspectPdf` |
+| Check structure, metadata, outline, and page resources | `inspect` (`validate` is an alias; add `--deep-check` for streams) | `inspectPdf` |
 | Join documents in input order | `merge` (first input is primary) | `mergePdf` |
 | Keep selected pages | `extract` | `extractPdf` |
 | Write multiple named page subsets | `split` | `splitPdf` |
@@ -44,11 +44,11 @@ The last command writes a new file **only if lossless compression meets the limi
 | Write every page in a new order | `reorder` | `reorderPages` |
 | Reduce file size | `compress` | `compressPdf` |
 | Read embedded text, not OCR | `extract-text` | `extractText` |
-| Save a page as a PNG | `render-page` | `renderPage` |
+| Save a page (or cropped region) as a PNG | `render-page` | `renderPage` |
 | Write a password-protected copy | `encrypt` | `encryptPdf` |
 | Write a plaintext copy with a known password | `decrypt` | `decryptPdf` |
 
-Page selections are 1-based. Extract, remove-pages, extract-text, and each split part use ascending unique selections; split parts may overlap. Reorder is different: its list is the output order, a full permutation containing every source page exactly once, written to a distinct output. The ascending order is valid. For page operations, check the `preservation` report or require the aspects you need; for example, merging does not combine every input's bookmarks. For password protection, use the hidden terminal prompt or a private password file (`chmod 600`), never a literal password in arguments. An intentionally empty open password does **not** keep contents confidential. See [operation details and limitations](docs/PROTOCOLS.md).
+Page selections are 1-based. Extract, remove-pages, extract-text, and each split part use ascending unique selections; split parts may overlap. Reorder is different: its list is the output order, a full permutation containing every source page exactly once, written to a distinct output. The ascending order is valid. For page operations, check the `preservation` report or require the aspects you need; for example, merging does not combine every input's bookmarks. `render-page` excludes annotations and form widgets by default (`--include-annotations`, `--include-forms`) and can clip a region in PDF points (`--crop left,bottom,right,top`). For password protection — and for opening encrypted PDFs read-only with `inspect`, `extract-text`, or `render-page` — use a private password file (`--password-file`, `chmod 600`) or the hidden terminal prompt (`--prompt-password`), never a literal password in arguments. An intentionally empty open password does **not** keep contents confidential. See [operation details and limitations](docs/PROTOCOLS.md).
 
 **Not implemented:** form filling, signing, OCR, and existing-text replacement. Inspection is not a signature-trust, PDF/A, or malware verdict.
 

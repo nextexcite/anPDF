@@ -6,6 +6,17 @@ SemVer prerelease suffixes, not production-qualified releases.
 
 ## [Unreleased]
 
+### Added
+- `inspectPdf` (`anpdf inspect`) now exposes top-level `tagged`, normalized `outline` entries (`title`, 1-based `level`, optional resolved 1-based `page`, capped at 1,000 entries with `outlineTruncated` and `OUTLINE_TRUNCATED`), extended `metadata` (`keywords`, `creationDate`, `modDate`), and deterministic per-page structural `fontCount` and `imageCount` across CLI, HTTP, and MCP (identical in `--no-default-features` builds without PDFium).
+- Read-only `password` support on `inspectPdf`, `extractText`, and `renderPage` via `--password-file` (`chmod 600`), `--prompt-password` (echo-disabled `/dev/tty` prompt), `--request-file`, piped stdin, and HTTP/MCP request bodies, unlocking content inputs inside private staging without publishing a decrypted PDF.
+- `renderPage` (`anpdf render-page`) optional `includeAnnotations` (`--include-annotations`), `includeForms` (`--include-forms`), and `crop` (`--crop left,bottom,right,top` in unrotated PDF user space matching `extractText` span bounds).
+
+### Changed
+- Terminal `anpdf inspect` summaries now display `tagged`, richer metadata snippets, a scan-only page hint (`fontCount == 0` with `imageCount > 0`), and an indented outline preview; `--help` and shell completions (`bash`, `zsh`, `fish`) include the new read-only credential and render flags.
+
+### Fixed
+- Restored `--features pdfoxide` worker resource-limit compilation (`limit_worker_as`) and `--features lossless-only` `compress --help` unit-test compatibility.
+
 ## [0.5.0] - 2026-11-25
 
 This is the first plain 0.5.0 milestone. The historical `v0.5.0-alpha.1` tag was an earlier layered-compression prerelease; this release supersedes that prerelease lineage and the intervening 0.4.x milestones.
