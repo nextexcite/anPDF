@@ -165,6 +165,21 @@ def outline_huge_fixture(count=1005):
         objs.append(f'<< /Title (Item {k}) /Parent 5 0 R{prev_part}{next_part} /Dest [3 0 R /Fit] >>'.encode())
     return build_pdf(objs)
 
+def outline_deep_fixture(depth=140):
+    objs=[
+        b'<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R >>',
+        b'<< /Type /Pages /Count 1 /Kids [3 0 R] >>',
+        b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << >> /Contents 4 0 R >>',
+        b'<< /Length 0 >>\nstream\n\nendstream',
+        b'<< /Type /Outlines /First 6 0 R /Last 6 0 R /Count 140 >>',
+    ]
+    for d in range(depth):
+        oid=6+d
+        parent=5 if d==0 else oid-1
+        child=f' /First {oid+1} 0 R /Last {oid+1} 0 R /Count 1' if d+1<depth else ''
+        objs.append(f'<< /Title (Depth {d+1}) /Parent {parent} 0 R{child} /Dest [3 0 R /Fit] >>'.encode())
+    return build_pdf(objs)
+
 def annot_vs_form_fixture():
     body=b'BT /F1 14 Tf 20 160 Td (CONTRACT-BODY) Tj ET'
     red_ap=b'1 0 0 rg 0 0 80 80 re f\n'
@@ -280,6 +295,7 @@ def run(routine=False):
     scan_only_pdf=scan_only_fixture()
     outline_rich_pdf=outline_rich_fixture()
     outline_huge_pdf=outline_huge_fixture()
+    outline_deep_pdf=outline_deep_fixture()
     annot_vs_form_pdf=annot_vs_form_fixture()
     (base/'outline-rich-src.pdf').write_bytes(outline_rich_pdf)
     subprocess.run([str(QPDF),'--encrypt','read-user-secret','read-owner-secret','256','--',str(base/'outline-rich-src.pdf'),str(base/'locked-read-src.pdf')],check=True,capture_output=True)
@@ -288,6 +304,7 @@ def run(routine=False):
         (root/'scan-only.pdf').write_bytes(scan_only_pdf)
         (root/'outline-rich.pdf').write_bytes(outline_rich_pdf)
         (root/'outline-huge.pdf').write_bytes(outline_huge_pdf)
+        (root/'outline-deep.pdf').write_bytes(outline_deep_pdf)
         (root/'annot-vs-form.pdf').write_bytes(annot_vs_form_pdf)
         shutil.copyfile(base/'locked-read-src.pdf',root/'locked-read.pdf')
         (root/'traced-rotated.pdf').write_bytes(gen.traced_pdf(1,parent_entries='/Rotate 90'))
@@ -363,6 +380,11 @@ def run(routine=False):
             op=next(o for o in discovery['operations'] if o['operationId']==name)
             assert op['engines']==engines
             assert op['status'].startswith('implemented' if engines else 'unavailable')
+            if name=='renderPage':
+                expected_caps={}
+                if pdfium:expected_caps['pdfium']={'includeAnnotations':True,'includeForms':True,'crop':True}
+                if PDFOXIDE:expected_caps['pdfoxide']={'includeAnnotations':False,'includeForms':False,'crop':False}
+                assert op['engineCapabilities']==expected_caps,op
             tool=next(t for t in tools if t['name']==name);assert tool['annotations']['readOnlyHint']==read_only
         cli=json.loads(subprocess.check_output([str(BIN),'operations']));assert cli==discovery
         assert len(discovery['operations'])==11
@@ -508,6 +530,7 @@ def run(routine=False):
           ('inspect',{'input':{'path':'mixed-elements.pdf'}},None),
           ('inspect',{'input':{'path':'outline-rich.pdf'}},None),
           ('inspect',{'input':{'path':'outline-huge.pdf'}},None),
+          ('inspect',{'input':{'path':'outline-deep.pdf'}},None),
           ('inspect',{'input':{'path':'locked-read.pdf'}},'ENCRYPTED_UNSUPPORTED'),
           ('inspect',{'input':{'path':'locked-read.pdf'},'password':'wrong-password'},'INVALID_PASSWORD'),
           ('inspect',{'input':{'path':'locked-read.pdf'},'password':'read-user-secret'},None),
@@ -539,6 +562,7 @@ def run(routine=False):
                 ('render-page',{'input':{'path':'oxide-blank.pdf'},'page':1,'dpi':72,'output':{'path':'blank.png'}},None),
                 ('render-page',{'input':{'path':'crop.pdf'},'page':1,'dpi':72,'output':{'path':'crop.png'}},'OUTPUT_EXISTS'),
                 ('extract-text',{'input':{'path':'locked-read.pdf'},'pages':[1],'password':'read-user-secret'},None),
+                ('render-page',{'input':{'path':'annot-vs-form.pdf'},'page':1,'dpi':72,'includeAnnotations':True,'output':{'path':'oxide-annots.png'}},'UNSUPPORTED_OPERATION'),
                 ('render-page',{'input':{'path':'annot-vs-form.pdf'},'page':1,'dpi':72,'includeForms':True,'output':{'path':'oxide-forms.png'}},'UNSUPPORTED_OPERATION'),
                 ('render-page',{'input':{'path':'annot-vs-form.pdf'},'page':1,'dpi':72,'crop':{'left':0,'bottom':0,'right':100,'top':100},'output':{'path':'oxide-crop.png'}},'UNSUPPORTED_OPERATION'),
             ]
@@ -615,6 +639,7 @@ def run(routine=False):
               ('render-page',{'input':{'path':'huge.pdf'},'page':1,'dpi':300,'crop':{'left':0,'bottom':0,'right':144,'top':144},'output':{'path':'huge-cropped.png'}},None),
               ('render-page',{'input':{'path':'three.pdf'},'page':1,'dpi':72,'crop':{'left':100,'bottom':0,'right':50,'top':100},'output':{'path':'crop-inverted.png'}},'INVALID_REQUEST'),
               ('render-page',{'input':{'path':'three.pdf'},'page':1,'dpi':72,'crop':{'left':400,'bottom':0,'right':500,'top':100},'output':{'path':'crop-oob.png'}},'INVALID_REQUEST'),
+              ('render-page',{'input':{'path':'three.pdf'},'page':1,'dpi':72,'crop':{'left':100.0,'bottom':100.0,'right':100.0+1e-12,'top':120.0},'output':{'path':'crop-tiny.png'}},'INVALID_REQUEST'),
             ])
             if os.environ.get('ANPDF_TEST_FONT'):
                 corpus.append(('extract-text',{'input':{'path':'provider-cjk.pdf'},'pages':[1]},None))
@@ -730,7 +755,7 @@ def run(routine=False):
                 assert digest(root/'default-unit.png')==digest(root/'crop.png')
                 assert digest(root/'null-unit.png')==digest(root/'crop.png')
                 assert digest(root/'crop.png')==digest(root/'oxide-annotation.png')!=digest(root/'blank.png')
-        assert all(not (root/name).exists() for root in roots.values() for name in ['missing.png','huge.png','locked-render-denied.png','locked-render-badpw.png','crop-inverted.png','crop-oob.png','oxide-forms.png','oxide-crop.png'])
+        assert all(not (root/name).exists() for root in roots.values() for name in ['missing.png','huge.png','locked-render-denied.png','locked-render-badpw.png','crop-inverted.png','crop-oob.png','crop-tiny.png','oxide-annots.png','oxide-forms.png','oxide-crop.png'])
         assert all(not list(root.glob('*unlocked*')) for root in roots.values())
         # Verify AX inspectPdf fields (tagged, outline, metadata, fontCount/imageCount) identically with or without PDFium.
         assert inspect_responses[('tagged.pdf',False)]['result']['tagged'] is True
@@ -761,6 +786,10 @@ def run(routine=False):
         assert ohuge['result']['hasOutline'] is True and ohuge['result']['outlineTruncated'] is True
         assert len(ohuge['result']['outline'])==1000 and ohuge['result']['outline'][0]=={'title':'Item 1','level':1,'page':1} and ohuge['result']['outline'][-1]=={'title':'Item 1000','level':1,'page':1}
         assert any(w['code']=='OUTLINE_TRUNCATED' for w in ohuge['warnings']),ohuge['warnings']
+        odeep=inspect_responses[('outline-deep.pdf',False)]
+        assert odeep['result']['hasOutline'] is True and odeep['result']['outlineTruncated'] is True
+        assert len(odeep['result']['outline'])==32 and odeep['result']['outline'][0]=={'title':'Depth 1','level':1,'page':1} and odeep['result']['outline'][-1]=={'title':'Depth 32','level':32,'page':1}
+        assert any(w['code']=='OUTLINE_TRUNCATED' for w in odeep['warnings']),odeep['warnings']
         lread=inspect_responses[('locked-read.pdf',True)]['result']
         assert lread['encrypted'] is True and lread['outline']==orich['outline'] and lread['metadata']==orich['metadata'],lread
         if pdfium:

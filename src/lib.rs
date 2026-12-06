@@ -1414,19 +1414,6 @@ fn preservation_status(inputs: &[Value], output: &Value, pages: Option<&[u64]>) 
 }
 
 fn bookmarks_match(input: &Value, output: &Value, pages: Option<&[u64]>) -> bool {
-    fn remap(outlines: &mut Value, pages: &[u64]) -> Option<()> {
-        for outline in outlines.as_array_mut()? {
-            if let Some(n) = outline["destpageposfrom1"].as_u64() {
-                let position = pages.iter().position(|p| *p == n)? as u64 + 1;
-                outline["destpageposfrom1"] = json!(position);
-                if let Some(dest) = outline["dest"].as_array_mut() {
-                    *dest.first_mut()? = json!(position);
-                }
-            }
-            remap(&mut outline["kids"], pages)?;
-        }
-        Some(())
-    }
     let Some(source) = input["preservationEvidence"]["bookmarks"].as_str() else {
         return false;
     };
@@ -1434,15 +1421,20 @@ fn bookmarks_match(input: &Value, output: &Value, pages: Option<&[u64]>) -> bool
         return false;
     };
     let (Ok(mut source), Ok(target)) = (
-        serde_json::from_str::<Value>(source),
-        serde_json::from_str::<Value>(target),
+        serde_json::from_str::<Vec<Value>>(source),
+        serde_json::from_str::<Vec<Value>>(target),
     ) else {
         return false;
     };
-    if let Some(pages) = pages
-        && remap(&mut source, pages).is_none()
-    {
-        return false;
+    if let Some(pages) = pages {
+        for item in &mut source {
+            if let Some(n) = item.get("p").and_then(Value::as_u64) {
+                let Some(idx) = pages.iter().position(|p| *p == n) else {
+                    return false;
+                };
+                item["p"] = json!(idx as u64 + 1);
+            }
+        }
     }
     source == target
 }

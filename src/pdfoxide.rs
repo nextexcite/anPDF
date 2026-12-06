@@ -67,6 +67,7 @@ impl PdfOxide {
             file_limit as libc::rlim_t,
             cpu_secs,
             768 * 1024 * 1024,
+            None,
         );
         let mut child = cmd
             .spawn()
@@ -139,6 +140,15 @@ impl RenderPageBackend for PdfOxide {
         output: &Path,
         control: &Control,
     ) -> Result<Vec<Value>> {
+        if spec.include_annotations {
+            return Err(Error(
+                "UNSUPPORTED_OPERATION",
+                Some(
+                    "pdfoxide cannot isolate annotations from form widgets; use engine \"pdfium\""
+                        .into(),
+                ),
+            ));
+        }
         if spec.include_forms {
             return Err(Error(
                 "UNSUPPORTED_OPERATION",
@@ -161,7 +171,6 @@ impl RenderPageBackend for PdfOxide {
                 input.into(),
                 spec.page.to_string().into(),
                 spec.dpi.to_string().into(),
-                (if spec.include_annotations { "1" } else { "0" }).into(),
             ],
             output,
             MAX_PNG_BYTES,
@@ -252,13 +261,7 @@ fn render_dimensions(
     Ok(dimensions)
 }
 
-fn rasterize(
-    doc: &PdfDocument,
-    page: usize,
-    dpi: u32,
-    include_annotations: bool,
-    mut output: impl Write,
-) -> Result<()> {
+fn rasterize(doc: &PdfDocument, page: usize, dpi: u32, mut output: impl Write) -> Result<()> {
     let page_dict = doc
         .get_page(page - 1)
         .map_err(|_| Error("INVALID_PDF", None))?;
@@ -284,7 +287,7 @@ fn rasterize(
         .map_err(|_| Error("INVALID_PDF", None))?;
     let dimensions = render_dimensions(info.media_box, info.crop_box, info.rotation, dpi)?;
     let mut options = RenderOptions::with_dpi(dpi);
-    options.render_annotations = include_annotations;
+    options.render_annotations = false;
     options.max_output_pixels = MAX_RENDER_PIXELS;
     let image = render_page(doc, page - 1, &options).map_err(|_| Error("INVALID_PDF", None))?;
     if (image.width, image.height) != dimensions {
@@ -328,16 +331,10 @@ fn run_worker(mut args: impl Iterator<Item = OsString>, mut output: impl Write) 
         j if j == OsStr::new("render") => {
             let page = page(args.next().ok_or(Error("INVALID_REQUEST", None))?)?;
             let dpi = number(args.next().ok_or(Error("INVALID_REQUEST", None))?)?;
-            let include_annotations = match args.next() {
-                None => false,
-                Some(v) if v == OsStr::new("0") => false,
-                Some(v) if v == OsStr::new("1") => true,
-                Some(_) => return Err(Error("INVALID_REQUEST", None)),
-            };
             if !(36..=300).contains(&dpi) || args.next().is_some() {
                 return Err(Error("INVALID_REQUEST", None));
             }
-            rasterize(&doc, page, dpi as u32, include_annotations, &mut output)?;
+            rasterize(&doc, page, dpi as u32, &mut output)?;
         }
         _ => return Err(Error("INVALID_REQUEST", None)),
     }

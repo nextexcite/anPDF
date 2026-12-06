@@ -1167,7 +1167,7 @@
             }
           }
         },
-        "description": "Write a PNG file, not inline image data, for one 1-based page (144 DPI by default). Applies page crop and rotation on a white background; annotations and form widgets are excluded by default unless includeAnnotations or includeForms is true. Optional crop clips to a rectangle in unrotated PDF default user space (matching extractText span bounds). Supply password to render an encrypted PDF without writing a decrypted PDF copy. Requires a configured rendering engine. Output is limited to 8192 pixels per side, 16,777,216 total pixels, and 64 MiB."
+        "description": "Write a PNG file, not inline image data, for one 1-based page (144 DPI by default). Applies page crop and rotation on a white background; annotations and form widgets are excluded by default unless includeAnnotations or includeForms is true. Optional crop clips to a rectangle in unrotated PDF default user space (matching extractText span bounds). Supply password to render an encrypted PDF without writing a decrypted PDF copy. Requires a configured rendering engine. Output is limited to 8192 pixels per side, 16,777,216 total pixels, and 64 MiB. includeAnnotations, includeForms, and crop are supported by engine \"pdfium\" and return UNSUPPORTED_OPERATION on preview engine \"pdfoxide\"."
       }
     },
     "/v1/encrypt": {
@@ -2173,13 +2173,11 @@
           "pdfVersion",
           "structuralStatus",
           "encrypted",
-          "tagged",
           "forms",
           "signatures",
           "signatureValidity",
           "actions",
           "hasOutline",
-          "outline",
           "hasAttachments",
           "metadata",
           "pages"

@@ -2403,11 +2403,29 @@ fn read_secret_file(flag: &str, path: &str) -> Result<String> {
     Ok(text.lines().next().unwrap_or_default().to_string())
 }
 
-/// Hidden prompt on /dev/tty: termios echo off for the entry, restored
-/// before returning. Bounded at 1 KiB.
+#[cfg(unix)]
+struct EchoGuard {
+    fd: libc::c_int,
+    saved: libc::termios,
+    newline_on_drop: bool,
+}
+
+#[cfg(unix)]
+impl Drop for EchoGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved);
+            if self.newline_on_drop {
+                let _ = libc::write(self.fd, b"\n".as_ptr().cast::<libc::c_void>(), 1);
+            }
+        }
+    }
+}
+
+/// Hidden prompt on `/dev/tty`: termios echo MUST be disabled and verified
+/// before prompting or reading, and restored via RAII on every exit path.
 #[cfg(unix)]
 fn prompt_secret(prompt: &str) -> Result<String> {
-    use std::os::unix::io::AsRawFd;
     let mut tty = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -2417,49 +2435,65 @@ fn prompt_secret(prompt: &str) -> Result<String> {
                 "{prompt} — no terminal for a hidden prompt; use --password-file, --request-file or piped stdin"
             ))
         })?;
+    prompt_secret_from_file(prompt, &mut tty)
+}
+
+#[cfg(unix)]
+fn prompt_secret_from_file(prompt: &str, tty: &mut std::fs::File) -> Result<String> {
+    use std::os::unix::io::AsRawFd;
     let fd = tty.as_raw_fd();
+    let no_echo = || {
+        bad(format!(
+            "{prompt} — cannot disable terminal echo; use --password-file, --request-file or piped stdin"
+        ))
+    };
     let mut saved: libc::termios = unsafe { std::mem::zeroed() };
-    let masked = unsafe { libc::tcgetattr(fd, &mut saved) } == 0;
-    if masked {
-        let mut silent = saved;
-        silent.c_lflag &= !libc::ECHO;
-        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &silent) };
+    if unsafe { libc::tcgetattr(fd, &mut saved) } != 0 {
+        return Err(no_echo());
     }
-    let read_result = (|| -> Result<String> {
-        tty.write_all(prompt.as_bytes())?;
-        tty.flush()?;
-        let mut line = Vec::new();
-        let mut byte = [0u8; 1];
-        let mut terminated = false;
-        loop {
-            let n = tty.read(&mut byte)?;
-            if n == 0 {
-                break;
-            }
-            if byte[0] == b'\n' {
-                terminated = true;
-                break;
-            }
-            line.push(byte[0]);
-            if line.len() > 1024 {
-                return Err(bad("password entry too long"));
-            }
-        }
-        // A bare Enter is an intentionally empty password (an owner-only
-        // file); EOF without a newline is a cancelled entry, which is
-        // different.
-        if !terminated {
-            return Err(bad("password entry cancelled"));
-        }
-        Ok(String::from_utf8_lossy(&line)
-            .trim_end_matches('\r')
-            .to_string())
-    })();
-    if masked {
-        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &saved) };
-        let _ = tty.write_all(b"\n");
+    let mut silent = saved;
+    silent.c_lflag &= !libc::ECHO;
+    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &silent) } != 0 {
+        return Err(no_echo());
     }
-    read_result
+    let mut guard = EchoGuard {
+        fd,
+        saved,
+        newline_on_drop: false,
+    };
+    let mut actual: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(fd, &mut actual) } != 0 || (actual.c_lflag & libc::ECHO) != 0 {
+        return Err(no_echo());
+    }
+    guard.newline_on_drop = true;
+    tty.write_all(prompt.as_bytes())?;
+    tty.flush()?;
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    let mut terminated = false;
+    loop {
+        let n = tty.read(&mut byte)?;
+        if n == 0 {
+            break;
+        }
+        if byte[0] == b'\n' {
+            terminated = true;
+            break;
+        }
+        line.push(byte[0]);
+        if line.len() > 1024 {
+            return Err(bad("password entry too long"));
+        }
+    }
+    // A bare Enter is an intentionally empty password (an owner-only
+    // file); EOF without a newline is a cancelled entry, which is
+    // different.
+    if !terminated {
+        return Err(bad("password entry cancelled"));
+    }
+    Ok(String::from_utf8_lossy(&line)
+        .trim_end_matches('\r')
+        .to_string())
 }
 
 #[cfg(not(unix))]
@@ -2695,6 +2729,28 @@ fn tty_escape(s: &str) -> String {
             }
         })
         .collect()
+}
+
+/// Preserve intentional newlines and tabs in terminal text output while
+/// escaping lone `\r` and control/ANSI sequences from untrusted PDF content.
+fn tty_escape_multiline(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' && chars.peek() == Some(&'\n') {
+            out.push('\n');
+            chars.next();
+        } else if c == '\n' || c == '\t' {
+            out.push(c);
+        } else if c.is_control() {
+            for escaped in c.escape_default() {
+                out.push(escaped);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Result paths are workspace-relative; on a terminal print them
@@ -2982,7 +3038,7 @@ fn human_result(v: &Value, root: Option<&Path>) -> Option<String> {
             ));
             for p in &pages {
                 lines.push(format!("── page {} ──", u64_field(p, "page")));
-                lines.push(str_field(p, "text").to_string());
+                lines.push(tty_escape_multiline(str_field(p, "text")));
             }
         }
         "renderPage" => {
@@ -4457,5 +4513,37 @@ mod tests {
             s2.contains("scan hint: page(s) 1-2, 4 contain images without font resources"),
             "{s2}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prompt_secret_fails_closed_on_non_tty_and_extract_text_escapes_controls() {
+        use std::io::Read as _;
+        let mut non_tty = tempfile::tempfile().unwrap();
+        let err = super::prompt_secret_from_file("Password: ", &mut non_tty)
+            .unwrap_err()
+            .message();
+        assert!(err.contains("cannot disable terminal echo"), "{err}");
+        let mut written = Vec::new();
+        non_tty.read_to_end(&mut written).unwrap();
+        assert!(written.is_empty());
+
+        let extracted = serde_json::json!({
+            "operationId": "extractText",
+            "result": {
+                "engine": "pdfium",
+                "pages": [{
+                    "page": 1,
+                    "text": "Line 1\r\n\tIndented\rFake\x1b[31mRed\x07\u{009b}CSI",
+                    "spans": []
+                }]
+            }
+        });
+        let s = super::human_result(&extracted, None).unwrap();
+        assert!(
+            s.contains("Line 1\n\tIndented\\rFake\\u{1b}[31mRed\\u{7}\\u{9b}CSI"),
+            "{s}"
+        );
+        assert!(!s.contains('\x1b') && !s.contains('\x07') && !s.contains('\r'));
     }
 }
