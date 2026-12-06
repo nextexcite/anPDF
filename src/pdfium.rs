@@ -887,6 +887,7 @@ fn process_with_pdfium(pdfium: &Pdfium, request: &Value) -> Result<Value> {
             .ok_or(Error("INVALID_REQUEST", None))? as u32;
         let include_annotations = request["includeAnnotations"].as_bool().unwrap_or(false);
         let include_forms = request["includeForms"].as_bool().unwrap_or(false);
+        let mut applied_crop: Option<(f32, f32)> = None;
         if let Some(crop_req) = request.get("crop") {
             let req_left = crop_req["left"]
                 .as_f64()
@@ -946,30 +947,70 @@ fn process_with_pdfium(pdfium: &Pdfium, request: &Value) -> Result<Value> {
                     Some("crop rectangle lies outside the visible page bounds".into()),
                 ));
             }
+            let (ml, mb, mr, mt) = (
+                media.0 as f32,
+                media.1 as f32,
+                media.2 as f32,
+                media.3 as f32,
+            );
+            if ![ml, mb, mr, mt].iter().all(|n| n.is_finite()) || ml >= mr || mb >= mt {
+                return Err(Error("INVALID_PDF", None));
+            }
+            let (cl, cb, cr, ct) = (left as f32, bottom as f32, right as f32, top as f32);
+            if ![cl, cb, cr, ct].iter().all(|n| n.is_finite()) || cl >= cr || cb >= ct {
+                return Err(Error(
+                    "INVALID_REQUEST",
+                    Some(
+                        "crop rectangle is too small or out of single-precision PDF coordinate range"
+                            .into(),
+                    ),
+                ));
+            }
             {
                 let mut page = document
                     .pages_mut()
                     .get(idx)
                     .map_err(|_| Error("INVALID_REQUEST", None))?;
                 page.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
-                let media_rect = PdfRect::new_from_values(
-                    media.1 as f32,
-                    media.0 as f32,
-                    media.3 as f32,
-                    media.2 as f32,
-                );
-                let crop_rect =
-                    PdfRect::new_from_values(bottom as f32, left as f32, top as f32, right as f32);
+                let media_rect = PdfRect::new_from_values(mb, ml, mt, mr);
+                let crop_rect = PdfRect::new_from_values(cb, cl, ct, cr);
                 page.boundaries_mut()
                     .set_media(media_rect)
                     .and_then(|()| page.boundaries_mut().set_crop(crop_rect))
                     .map_err(|_| Error("INVALID_PDF", None))?;
             }
+            applied_crop = Some((cr - cl, ct - cb));
         }
         let mut page = document
             .pages_mut()
             .get(idx)
             .map_err(|_| Error("INVALID_REQUEST", None))?;
+        if let Some((cw, ch)) = applied_crop {
+            let (exp_w, exp_h) = match page.rotation().ok() {
+                Some(PdfPageRenderRotation::Degrees90 | PdfPageRenderRotation::Degrees270) => {
+                    (ch, cw)
+                }
+                _ => (cw, ch),
+            };
+            let actual_w = page.width().value;
+            let actual_h = page.height().value;
+            let tol_w = (exp_w * 1e-3).max(0.5);
+            let tol_h = (exp_h * 1e-3).max(0.5);
+            if !actual_w.is_finite()
+                || !actual_h.is_finite()
+                || !cw.is_finite()
+                || !ch.is_finite()
+                || cw <= 0.0
+                || ch <= 0.0
+                || (actual_w - exp_w).abs() > tol_w
+                || (actual_h - exp_h).abs() > tol_h
+            {
+                return Err(Error(
+                    "INVALID_REQUEST",
+                    Some("crop rectangle could not be applied to page bounds".into()),
+                ));
+            }
+        }
         if include_annotations != include_forms {
             page.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
             let count = page.annotations().len();
@@ -1334,7 +1375,8 @@ mod tests {
         let huge_cropped = image::open(&huge_crop_png).unwrap();
         assert_eq!((huge_cropped.width(), huge_cropped.height()), (100, 100));
 
-        // Out-of-bounds crop fails with INVALID_REQUEST.
+        // Out-of-bounds crop fails with INVALID_REQUEST without publishing a PNG.
+        let oob_png = tmp.path().join("oob.png");
         let err = process_with_pdfium(
             &pdfium,
             &json!({
@@ -1342,10 +1384,43 @@ mod tests {
                 "page": 1,
                 "dpi": 72,
                 "crop": {"left": 250.0, "bottom": 250.0, "right": 300.0, "top": 300.0},
-                "output": tmp.path().join("oob.png").to_str().unwrap(),
+                "output": oob_png.to_str().unwrap(),
             }),
         )
         .unwrap_err();
         assert_eq!(err.0, "INVALID_REQUEST");
+        assert!(!oob_png.exists());
+
+        // Sub-ULP f32 collapse and f32 overflow fail closed with INVALID_REQUEST
+        // instead of silently falling back to MediaBox.
+        let collapsed_png = tmp.path().join("collapsed.png");
+        let err = process_with_pdfium(
+            &pdfium,
+            &json!({
+                "input": pdf_path.to_str().unwrap(),
+                "page": 1,
+                "dpi": 72,
+                "crop": {"left": 100.0, "bottom": 100.0, "right": 100.0 + 1e-12, "top": 120.0},
+                "output": collapsed_png.to_str().unwrap(),
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err.0, "INVALID_REQUEST");
+        assert!(!collapsed_png.exists());
+
+        let edge_collapsed_png = tmp.path().join("edge-collapsed.png");
+        let err = process_with_pdfium(
+            &pdfium,
+            &json!({
+                "input": pdf_path.to_str().unwrap(),
+                "page": 1,
+                "dpi": 72,
+                "crop": {"left": 200.0 - 1e-12, "bottom": 0.0, "right": 250.0, "top": 100.0},
+                "output": edge_collapsed_png.to_str().unwrap(),
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err.0, "INVALID_REQUEST");
+        assert!(!edge_collapsed_png.exists());
     }
 }

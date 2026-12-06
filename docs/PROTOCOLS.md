@@ -82,7 +82,7 @@ or whether a compression target can be met.
 
 ### Inspection, text, and rendering
 
-`inspectPdf` parses the PDF object graph via `qpdf` (`deepCheck: true` also decodes stream payloads) and reports `pageCount`, `bytes`, `pdfVersion`, `structuralStatus`, `encrypted`, `tagged` (from `/StructTreeRoot` or `/MarkInfo << /Marked true >>`), `forms`, `signatures`, `signatureValidity`, `actions`, `hasMetadata`, `metadata` (`title`, `author`, `subject`, `keywords`, `creator`, `producer`, `creationDate`, `modDate`), `hasOutline`, a flattened pre-order `outline` (`title`, 1-based `level` 1–32, and 1-based `page` when the destination resolves in the page tree; capped at 1,000 entries with `outlineTruncated: true` and an `OUTLINE_TRUNCATED` warning), `hasAttachments`, and per-page geometry plus structural `annotationCount`, `fontCount`, and `imageCount`. `fontCount` and `imageCount` inspect inherited `/Resources` and nested `/Form` XObjects without decoding streams or loading PDFium, so `--no-default-features` builds report identical results and scan-only pages surface `fontCount: 0` alongside `imageCount > 0`.
+`inspectPdf` parses the PDF object graph via `qpdf` (`deepCheck: true` also decodes stream payloads) and reports `pageCount`, `bytes`, `pdfVersion`, `structuralStatus`, `encrypted`, `tagged` (from `/StructTreeRoot` or `/MarkInfo << /Marked true >>`), `forms`, `signatures`, `signatureValidity`, `actions`, `hasMetadata`, `metadata` (`title`, `author`, `subject`, `keywords`, `creator`, `producer`, `creationDate`, `modDate`), `hasOutline`, a flattened pre-order `outline` (`title`, 1-based `level` 1–32, and 1-based `page` when the destination resolves in the page tree; capped at 1,000 entries with `outlineTruncated: true` and an `OUTLINE_TRUNCATED` warning), `hasAttachments`, and per-page geometry plus structural `annotationCount`, `fontCount`, and `imageCount`. `fontCount` and `imageCount` inspect inherited `/Resources` and bounded nested `/Form` XObjects without decoding streams or loading PDFium, so `--no-default-features` builds report identical results and scan-only pages surface `fontCount: 0` alongside `imageCount > 0`. If resource traversal reaches a structural depth, per-page form, or job budget limit, `fontCount` and `imageCount` are omitted for affected pages and a `RESOURCE_COUNTS_OMITTED` warning is emitted rather than returning partial counts. New optional `InspectResult` fields (`tagged`, `outline`, `outlineTruncated`, `fontCount`, `imageCount`, extended `metadata`) remain additive inside `contractVersion: "1.0.0"`, matching pre-1.0 conventions: strict closed-object response validators should refresh schemas from discovery or `contracts/v1/openapi.json`.
 
 `extractText` takes `input` and a strictly increasing list of 1–100 one-based
 `pages`. It returns each requested page's plain text and positioned spans in
@@ -106,7 +106,9 @@ policy applies and the original PDF is never overwritten.
 
 Both operations accept an optional `engine` ID and report the selected
 `engine` in the result. CLI and HTTP discovery list configured `engines` in
-preference order; they do not probe engine health. MCP lists both schemas even
+preference order (`renderPage` discovery also includes per-engine
+`engineCapabilities` for `includeAnnotations`, `includeForms`, and `crop`); they
+do not probe engine health. MCP lists both schemas even
 when a backend is not installed. Missing providers, including an explicit
 engine not registered for that capability, return `BACKEND_UNAVAILABLE` before
 opening the input. No request is retried on a different engine. The qpdf-only
@@ -153,10 +155,11 @@ a short-lived subprocess. It does not enable OCR. Missing embedded fonts may
 use system fonts, so control the font environment when comparing pixels across
 machines. With `extractText`, filled form text-field values can appear in
 `text` but are not included in `spans`, so callers cannot locate those values
-from the extraction result. For pages with a non-default PDF `/UserUnit`, or when `includeForms: true` or
-`crop` is requested, `renderPage` on `pdfoxide` returns `UNSUPPORTED_OPERATION`
-rather than rendering inaccurately (`includeAnnotations` and read-only
-`password` are supported).
+from the extraction result. For pages with a non-default PDF `/UserUnit`, or when `includeAnnotations: true`,
+`includeForms: true`, or `crop` is requested, `renderPage` on `pdfoxide`
+returns `UNSUPPORTED_OPERATION` rather than rendering inaccurately or failing
+to isolate form widgets from other annotations (read-only `password` is
+supported).
 The feature build is for evaluation, not the default distribution.
 Run the existing cross-surface fixture suite with `ANPDF_EXPECT_PDFOXIDE=1`
 and `ANPDF_QPDF` pointing at the pinned qpdf.
