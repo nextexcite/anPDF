@@ -1180,6 +1180,7 @@ def run(routine=False):
         code,tty_pw=run_pty(['inspect','--root',str(roots['cli']),'--qpdf',str(QPDF),'--prompt-password','locked-read.pdf'],feed=b'read-user-secret\n')
         assert code==0 and b'Password:' in tty_pw and b'read-user-secret' not in tty_pw and b'encrypted' in tty_pw and b'Chapter 1 (p. 1)' in tty_pw,tty_pw
         def check_prompt_signal_restores_echo(sig_name):
+            import re
             mfd,sfd=pty.openpty()
             try:
                 def pty_lflag():
@@ -1190,14 +1191,25 @@ def run(routine=False):
                 attrs=termios.tcgetattr(sfd)
                 attrs[3]|=termios.ECHO|termios.ISIG|termios.ICANON
                 termios.tcsetattr(sfd,termios.TCSANOW,attrs)
+                wrapper=(
+                    "import os,signal,subprocess,sys,termios;"
+                    "signal.signal(signal.SIGINT,signal.SIG_IGN);"
+                    "p=subprocess.Popen(sys.argv[1:],preexec_fn=lambda:signal.signal(signal.SIGINT,signal.SIG_DFL));"
+                    "os.write(1,f'CHILD={p.pid}\\n'.encode());"
+                    "rc=p.wait();"
+                    "echo=1 if (termios.tcgetattr(0)[3]&termios.ECHO) else 0;"
+                    "os.write(1,f'\\nRC={rc} ECHO={echo}\\n'.encode());"
+                    "line=sys.stdin.readline();"
+                    "os.write(1,f'NEXT={line!r}\\n'.encode())"
+                )
                 def child_tty():
                     os.setsid()
                     fcntl.ioctl(0,termios.TIOCSCTTY,0)
                 proc=subprocess.Popen(
-                    [str(BIN),'inspect','--root',str(roots['cli']),'--qpdf',str(QPDF),'--prompt-password','locked-read.pdf'],
+                    [sys.executable,'-c',wrapper,str(BIN),'inspect','--root',str(roots['cli']),'--qpdf',str(QPDF),'--prompt-password','locked-read.pdf'],
                     stdin=sfd,stdout=sfd,stderr=sfd,preexec_fn=child_tty,close_fds=True,
                 )
-                buf=b'';deadline=time.time()+10;signaled=False
+                buf=b'';deadline=time.time()+10;signaled=False;fed_next=False;child_pid=None
                 while time.time()<deadline:
                     rlist,_,_=select.select([mfd],[],[],0.05)
                     if rlist:
@@ -1206,17 +1218,26 @@ def run(routine=False):
                         except OSError:
                             chunk=b''
                         if chunk:buf+=chunk
-                    if not signaled and b'Password:' in buf:
-                        assert (pty_lflag()&termios.ECHO)==0,(sig_name,pty_lflag())
+                    if child_pid is None:
+                        m=re.search(rb'CHILD=(\d+)',buf)
+                        if m:child_pid=int(m.group(1))
+                    if not signaled and child_pid is not None and b'Password:' in buf:
+                        assert (pty_lflag()&termios.ECHO)==0,(sig_name,pty_lflag(),buf)
+                        os.write(mfd,b'partial-secret-before-cancel')
+                        time.sleep(0.05)
                         if sig_name=='SIGINT':
                             os.write(mfd,b'\x03')
                         else:
-                            os.kill(proc.pid,signal.SIGTERM)
+                            os.kill(child_pid,signal.SIGTERM)
                         signaled=True
-                    if signaled and proc.poll() is not None:
+                    expected_rc=128+(signal.SIGINT if sig_name=='SIGINT' else signal.SIGTERM)
+                    if signaled and not fed_next and f'RC={expected_rc} ECHO=1'.encode() in buf:
+                        os.write(mfd,b'clean-next-line\n')
+                        fed_next=True
+                    if fed_next and proc.poll() is not None:
                         break
-                assert signaled,(sig_name,buf)
-                rc=proc.wait(timeout=5)
+                assert signaled and fed_next,(sig_name,buf)
+                wrap_rc=proc.wait(timeout=5)
                 while select.select([mfd],[],[],0.05)[0]:
                     try:
                         chunk=os.read(mfd,4096)
@@ -1224,10 +1245,10 @@ def run(routine=False):
                         break
                     if not chunk:break
                     buf+=chunk
-                expected_rc=128+(signal.SIGINT if sig_name=='SIGINT' else signal.SIGTERM)
-                assert rc==expected_rc,(sig_name,rc,buf)
-                assert (pty_lflag()&termios.ECHO)!=0,(sig_name,pty_lflag(),buf)
+                assert wrap_rc==0,(sig_name,wrap_rc,buf)
                 assert b'TIMEOUT' in buf,(sig_name,buf)
+                assert b'partial-secret-before-cancel' not in buf,(sig_name,buf)
+                assert b"NEXT='clean-next-line\\n'" in buf,(sig_name,buf)
             finally:
                 os.close(mfd);os.close(sfd)
         check_prompt_signal_restores_echo('SIGINT')

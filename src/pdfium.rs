@@ -195,18 +195,32 @@ fn lopdf_page_boxes(input: &str, page_number: u64) -> Option<(BoxRect, BoxRect)>
     let page_num = u32::try_from(page_number).ok()?;
     let &page_id = doc.get_pages().get(&page_num)?;
     let mut page = doc.get_dictionary(page_id).ok()?;
-    let mut media_obj = None;
-    let mut crop_obj = None;
+    let mut media_obj: Option<&Object> = None;
+    let mut crop_obj: Option<&Object> = None;
+    let mut reached_root = false;
     let mut seen = std::collections::HashSet::new();
     seen.insert(page_id);
     for _ in 0..64 {
-        if media_obj.is_none() && page.get(b"MediaBox").is_ok() {
-            media_obj = page.get_deref(b"MediaBox", &doc).ok();
+        if media_obj.is_none()
+            && let Ok(raw) = page.get(b"MediaBox")
+            && !matches!(raw, Object::Null)
+        {
+            let resolved = page.get_deref(b"MediaBox", &doc).ok()?;
+            if !matches!(resolved, Object::Null) {
+                media_obj = Some(resolved);
+            }
         }
-        if crop_obj.is_none() && page.get(b"CropBox").is_ok() {
-            crop_obj = page.get_deref(b"CropBox", &doc).ok();
+        if crop_obj.is_none()
+            && let Ok(raw) = page.get(b"CropBox")
+            && !matches!(raw, Object::Null)
+        {
+            let resolved = page.get_deref(b"CropBox", &doc).ok()?;
+            if !matches!(resolved, Object::Null) {
+                crop_obj = Some(resolved);
+            }
         }
         let Ok(parent) = page.get(b"Parent") else {
+            reached_root = true;
             break;
         };
         let parent_id = parent.as_reference().ok()?;
@@ -215,27 +229,46 @@ fn lopdf_page_boxes(input: &str, page_number: u64) -> Option<(BoxRect, BoxRect)>
         }
         page = doc.get_dictionary(parent_id).ok()?;
     }
+    if !reached_root && (media_obj.is_none() || crop_obj.is_none()) {
+        return None;
+    }
+    fn deref_num<'a>(doc: &'a Document, mut o: &'a Object) -> Option<f64> {
+        for _ in 0..8 {
+            match o {
+                Object::Integer(i) => return Some(*i as f64),
+                Object::Real(f) => return Some(f64::from(*f)),
+                Object::Reference(id) => o = doc.get_object(*id).ok()?,
+                _ => return None,
+            }
+        }
+        None
+    }
     let parse_box = |obj: &Object| -> Option<BoxRect> {
         let [a, b, c, d] = obj.as_array().ok()?.as_slice() else {
             return None;
         };
-        let num = |o: &Object| match o {
-            Object::Integer(i) => Some(*i as f64),
-            Object::Real(f) => Some(f64::from(*f)),
-            _ => None,
-        };
-        normalize_rect([num(a)?, num(b)?, num(c)?, num(d)?])
+        normalize_rect([
+            deref_num(&doc, a)?,
+            deref_num(&doc, b)?,
+            deref_num(&doc, c)?,
+            deref_num(&doc, d)?,
+        ])
     };
     let media = parse_box(media_obj?)?;
-    let visible = match crop_obj.and_then(parse_box) {
-        Some(c) => {
+    let visible = match crop_obj {
+        Some(raw_crop) => {
+            let c = parse_box(raw_crop)?;
             let (l, b, r, t) = (
                 media.0.max(c.0),
                 media.1.max(c.1),
                 media.2.min(c.2),
                 media.3.min(c.3),
             );
-            if l < r && b < t { (l, b, r, t) } else { media }
+            if l < r && b < t {
+                (l, b, r, t)
+            } else {
+                return None;
+            }
         }
         None => media,
     };
@@ -927,12 +960,19 @@ fn process_with_pdfium(pdfium: &Pdfium, request: &Value) -> Result<Value> {
                             .media()
                             .ok()
                             .and_then(|b| pdfium_rect_to_box(b.bounds))?;
-                        let v = page
+                        let v = match page
                             .boundaries()
                             .crop()
                             .ok()
                             .and_then(|b| pdfium_rect_to_box(b.bounds))
-                            .unwrap_or(m);
+                        {
+                            Some(c) => {
+                                let (l, b, r, t) =
+                                    (m.0.max(c.0), m.1.max(c.1), m.2.min(c.2), m.3.min(c.3));
+                                if l < r && b < t { (l, b, r, t) } else { m }
+                            }
+                            None => m,
+                        };
                         Some((m, v))
                     })
                     .ok_or(Error("INVALID_PDF", None))?
@@ -1422,5 +1462,101 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.0, "INVALID_REQUEST");
         assert!(!edge_collapsed_png.exists());
+
+        // Indirect numeric /CropBox coordinates are honored, so a crop inside the hidden
+        // MediaBox margin fails closed instead of substituting MediaBox.
+        let mut ind_doc = Document::with_version("1.5");
+        let ind_pages_id = ind_doc.new_object_id();
+        let ind_content_id = ind_doc.add_object(Stream::new(Dictionary::new(), Vec::new()));
+        let ind_left = ind_doc.add_object(Object::Integer(50));
+        let ind_bottom = ind_doc.add_object(Object::Integer(50));
+        let ind_right = ind_doc.add_object(Object::Integer(150));
+        let ind_top = ind_doc.add_object(Object::Integer(150));
+        let ind_crop_box = ind_doc.add_object(Object::Array(vec![
+            Object::Reference(ind_left),
+            Object::Reference(ind_bottom),
+            Object::Reference(ind_right),
+            Object::Reference(ind_top),
+        ]));
+        let ind_page_id = ind_doc.add_object(Dictionary::from_iter(vec![
+            (b"Type".to_vec(), Object::Name(b"Page".to_vec())),
+            (b"Parent".to_vec(), Object::Reference(ind_pages_id)),
+            (
+                b"MediaBox".to_vec(),
+                Object::Array(vec![0.into(), 0.into(), 200.into(), 200.into()]),
+            ),
+            (b"CropBox".to_vec(), Object::Reference(ind_crop_box)),
+            (b"Contents".to_vec(), Object::Reference(ind_content_id)),
+        ]));
+        ind_doc.objects.insert(
+            ind_pages_id,
+            Object::Dictionary(Dictionary::from_iter(vec![
+                (b"Type".to_vec(), Object::Name(b"Pages".to_vec())),
+                (
+                    b"Kids".to_vec(),
+                    Object::Array(vec![Object::Reference(ind_page_id)]),
+                ),
+                (b"Count".to_vec(), Object::Integer(1)),
+            ])),
+        );
+        let ind_cat_id = ind_doc.add_object(Dictionary::from_iter(vec![
+            (b"Type".to_vec(), Object::Name(b"Catalog".to_vec())),
+            (b"Pages".to_vec(), Object::Reference(ind_pages_id)),
+        ]));
+        ind_doc.trailer.set("Root", ind_cat_id);
+        let ind_pdf_path = tmp.path().join("indirect-cropbox.pdf");
+        ind_doc.save(&ind_pdf_path).unwrap();
+
+        assert_eq!(
+            lopdf_page_boxes(ind_pdf_path.to_str().unwrap(), 1).unwrap(),
+            ((0.0, 0.0, 200.0, 200.0), (50.0, 50.0, 150.0, 150.0))
+        );
+        let hidden_margin_png = tmp.path().join("hidden-margin.png");
+        let err = process_with_pdfium(
+            &pdfium,
+            &json!({
+                "input": ind_pdf_path.to_str().unwrap(),
+                "page": 1,
+                "dpi": 72,
+                "crop": {"left": 0.0, "bottom": 0.0, "right": 40.0, "top": 40.0},
+                "output": hidden_margin_png.to_str().unwrap(),
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err.0, "INVALID_REQUEST");
+        assert!(!hidden_margin_png.exists());
+
+        let visible_ind_png = tmp.path().join("visible-indirect.png");
+        process_with_pdfium(
+            &pdfium,
+            &json!({
+                "input": ind_pdf_path.to_str().unwrap(),
+                "page": 1,
+                "dpi": 72,
+                "crop": {"left": 60.0, "bottom": 60.0, "right": 140.0, "top": 140.0},
+                "output": visible_ind_png.to_str().unwrap(),
+            }),
+        )
+        .unwrap();
+        let visible_ind_img = image::open(&visible_ind_png).unwrap();
+        assert_eq!(
+            (visible_ind_img.width(), visible_ind_img.height()),
+            (80, 80)
+        );
+
+        // Corrupted/disjoint present /CropBox returns None instead of falling back to MediaBox.
+        let mut bad_crop_doc = ind_doc;
+        bad_crop_doc
+            .get_object_mut(ind_page_id)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set(
+                "CropBox",
+                Object::Array(vec![210.into(), 210.into(), 250.into(), 250.into()]),
+            );
+        let bad_crop_path = tmp.path().join("disjoint-cropbox.pdf");
+        bad_crop_doc.save(&bad_crop_path).unwrap();
+        assert!(lopdf_page_boxes(bad_crop_path.to_str().unwrap(), 1).is_none());
     }
 }

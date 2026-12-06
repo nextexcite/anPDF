@@ -2428,6 +2428,7 @@ extern "C" fn prompt_signal_handler(sig: libc::c_int) {
     let fd = PROMPT_FD.swap(-1, Ordering::AcqRel);
     if fd >= 0 {
         unsafe {
+            libc::tcflush(fd, libc::TCIFLUSH);
             libc::tcsetattr(fd, libc::TCSANOW, PROMPT_SAVED.0.get());
             if PROMPT_NEWLINE.swap(false, Ordering::AcqRel) {
                 let _ = libc::write(fd, b"\n".as_ptr().cast::<libc::c_void>(), 1);
@@ -2447,6 +2448,7 @@ struct EchoGuard {
     fd: libc::c_int,
     saved: libc::termios,
     echo_modified: bool,
+    completed: bool,
     prev_actions: [(libc::c_int, libc::sigaction, bool); 3],
     _lock: MutexGuard<'static, ()>,
 }
@@ -2457,6 +2459,9 @@ impl Drop for EchoGuard {
         PROMPT_FD.swap(-1, Ordering::AcqRel);
         if self.echo_modified {
             unsafe {
+                if !self.completed {
+                    libc::tcflush(self.fd, libc::TCIFLUSH);
+                }
                 libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved);
                 if PROMPT_NEWLINE.swap(false, Ordering::AcqRel) {
                     let _ = libc::write(self.fd, b"\n".as_ptr().cast::<libc::c_void>(), 1);
@@ -2516,6 +2521,7 @@ fn prompt_secret_from_file(prompt: &str, tty: &mut std::fs::File) -> Result<Stri
         fd,
         saved,
         echo_modified: false,
+        completed: false,
         prev_actions: [
             (libc::SIGINT, zero_action, false),
             (libc::SIGTERM, zero_action, false),
@@ -2611,6 +2617,7 @@ fn prompt_secret_from_file(prompt: &str, tty: &mut std::fs::File) -> Result<Stri
     if !terminated {
         return Err(bad("password entry cancelled"));
     }
+    guard.completed = true;
     Ok(String::from_utf8_lossy(&line)
         .trim_end_matches('\r')
         .to_string())

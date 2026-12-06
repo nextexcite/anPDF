@@ -108,11 +108,13 @@ const MAX_PAGE_TREE_NODES: usize = 10_000;
 pub const MAX_OUTLINE_ITEMS: usize = 1_000;
 pub const MAX_OUTLINE_DEPTH: usize = 32;
 const MAX_OUTLINE_TITLE_BYTES: usize = 4_096;
+const MAX_OUTLINE_TITLE_HASH_BYTES: usize = 1024 * 1024;
 const MAX_OUTLINE_WALK: usize = 20_000;
 const MAX_EVIDENCE_ITEMS: usize = 2_000;
 const MAX_EVIDENCE_DEPTH: u64 = 256;
 const MAX_EVIDENCE_BYTES: usize = 256 * 1024;
 const MAX_NAMED_DEST_WORK: usize = 50_000;
+const MAX_NAMED_DEST_KEY_BYTES: usize = 1024 * 1024;
 const MAX_DEST_CANON_BYTES: usize = 8_192;
 const MAX_DEST_CANON_NODES: usize = 1_024;
 const MAX_OUTLINE_CANON_BUDGET: usize = 256 * 1024;
@@ -793,6 +795,9 @@ fn inherited_attr_checked<'a>(objs: &'a Value, start: &'a Value, key: &str) -> I
     let mut cur = start;
     let mut seen = Vec::new();
     for _ in 0..32 {
+        if !cur.is_object() {
+            return InheritedAttr::Indeterminate;
+        }
         if let Some(v) = cur.get(key) {
             return InheritedAttr::Found(v.as_str().filter(|s| is_indirect_ref(s)), v);
         }
@@ -809,7 +814,7 @@ fn inherited_attr_checked<'a>(objs: &'a Value, start: &'a Value, key: &str) -> I
             return InheritedAttr::Indeterminate;
         }
         seen.push(parent_ref);
-        let Some(next) = resolve_obj(objs, parent_ref) else {
+        let Some(next) = resolve_obj(objs, parent_ref).filter(|v| v.is_object()) else {
             return InheritedAttr::Indeterminate;
         };
         cur = next;
@@ -822,26 +827,28 @@ fn inherited_attr<'a>(objs: &'a Value, start: &'a Value, key: &str) -> Option<&'
         InheritedAttr::Absent | InheritedAttr::Indeterminate => None,
     }
 }
-fn qpdf_text(v: &Value) -> Option<String> {
+fn qpdf_text_slice(v: &Value) -> Option<&str> {
     let s = v.as_str()?;
     if let Some(u) = s.strip_prefix("u:") {
-        Some(u.to_string())
+        Some(u)
     } else if s.starts_with("b:") {
         None
     } else {
-        Some(s.to_string())
+        Some(s)
     }
 }
-fn bounded_utf8(mut s: String, max_bytes: usize) -> String {
+fn qpdf_text(v: &Value) -> Option<String> {
+    qpdf_text_slice(v).map(str::to_string)
+}
+fn bounded_utf8_str(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
-        return s;
+        return s.to_string();
     }
     let mut end = max_bytes;
     while !s.is_char_boundary(end) {
         end -= 1;
     }
-    s.truncate(end);
-    s
+    s[..end].to_string()
 }
 fn extract_metadata(objs: &Value) -> Value {
     let mut map = serde_json::Map::new();
@@ -958,6 +965,13 @@ fn extract_page_refs<'a>(
                 let kids = resolve_indirect(objs, kids_val)
                     .as_array()
                     .ok_or(Error("INVALID_PDF", None))?;
+                if walked
+                    .saturating_add(stack.len())
+                    .saturating_add(kids.len())
+                    > MAX_PAGE_TREE_NODES
+                {
+                    return Err(Error("LIMIT_EXCEEDED", None));
+                }
                 for kid in kids.iter().rev() {
                     let kid_ref = kid.as_str().filter(|s| is_indirect_ref(s));
                     stack.push((kid_ref, kid));
@@ -999,8 +1013,8 @@ struct OutlineExtraction {
 }
 
 struct NamedDests<'a> {
-    name_dests: std::collections::HashMap<String, &'a Value>,
-    string_dests: std::collections::HashMap<String, &'a Value>,
+    name_dests: std::collections::HashMap<&'a str, &'a Value>,
+    string_dests: std::collections::HashMap<&'a str, &'a Value>,
     complete: bool,
 }
 
@@ -1159,6 +1173,8 @@ fn collect_named_dests<'a>(
         complete: true,
     };
     let mut budget = MAX_NAMED_DEST_WORK;
+    let mut key_byte_budget = MAX_NAMED_DEST_KEY_BYTES;
+    let mut seen_key_ptrs = std::collections::HashSet::new();
     let mut steps = 0usize;
 
     if let Some(dests_entry) = catalog.get("/Dests") {
@@ -1168,13 +1184,14 @@ fn collect_named_dests<'a>(
                 if steps.is_multiple_of(256) {
                     control.check()?;
                 }
-                if budget == 0 {
+                if budget == 0 || k.len() > key_byte_budget {
                     dests.complete = false;
                     return Ok(dests);
                 }
                 budget -= 1;
+                key_byte_budget -= k.len();
                 // /Catalog /Dests maps PDF Name objects (keys starting with '/').
-                dests.name_dests.insert(k.clone(), v);
+                dests.name_dests.insert(k.as_str(), v);
             }
         } else if !dests_entry.is_null() {
             dests.complete = false;
@@ -1214,19 +1231,32 @@ fn collect_named_dests<'a>(
                 .and_then(Value::as_array)
             {
                 for chunk in pairs.chunks(2) {
-                    if chunk.len() != 2 {
-                        dests.complete = false;
-                        break;
+                    steps += 1;
+                    if steps.is_multiple_of(256) {
+                        control.check()?;
                     }
-                    if budget == 0 {
+                    if chunk.len() != 2 || budget == 0 {
                         dests.complete = false;
                         break;
                     }
                     budget -= 1;
                     // /Catalog /Names /Dests maps PDF string objects (qpdf "u:" / "b:").
-                    if let Some(raw_key) = resolve_indirect(objs, &chunk[0]).as_str() {
-                        dests.string_dests.insert(raw_key.to_string(), &chunk[1]);
+                    let key_val = resolve_indirect(objs, &chunk[0]);
+                    let Some(raw_key) = key_val.as_str().filter(|s| !is_indirect_ref(s)) else {
+                        dests.complete = false;
+                        continue;
+                    };
+                    let key_ptr = std::ptr::from_ref(key_val) as usize;
+                    if !seen_key_ptrs.insert(key_ptr) {
+                        dests.complete = false;
+                        continue;
                     }
+                    if raw_key.len() > key_byte_budget {
+                        dests.complete = false;
+                        break;
+                    }
+                    key_byte_budget -= raw_key.len();
+                    dests.string_dests.insert(raw_key, &chunk[1]);
                 }
             }
             if let Some(kids) = node
@@ -1234,6 +1264,10 @@ fn collect_named_dests<'a>(
                 .map(|v| resolve_indirect(objs, v))
                 .and_then(Value::as_array)
             {
+                if stack.len().saturating_add(kids.len()) > budget {
+                    dests.complete = false;
+                    break;
+                }
                 for kid in kids.iter().rev() {
                     stack.push(kid);
                 }
@@ -1459,6 +1493,9 @@ fn extract_outlines_from_objects(
     let mut canon_budget = MAX_OUTLINE_CANON_BUDGET;
     let mut dest_hash_cache: std::collections::HashMap<usize, Option<String>> =
         std::collections::HashMap::new();
+    let mut title_hash_budget = MAX_OUTLINE_TITLE_HASH_BYTES;
+    let mut title_hash_cache: std::collections::HashMap<usize, Option<String>> =
+        std::collections::HashMap::new();
     let mut visited = std::collections::HashSet::new();
     let mut stack: Vec<(u64, String)> = vec![(1, first_ref.to_string())];
     let mut walked = 0usize;
@@ -1496,10 +1533,6 @@ fn extract_outlines_from_objects(
             .map(|v| resolve_indirect(objs, v))
             .unwrap_or(&Value::Null);
         let raw_title = title_val.as_str().unwrap_or("");
-        let disp_title = bounded_utf8(
-            qpdf_text(title_val).unwrap_or_default(),
-            MAX_OUTLINE_TITLE_BYTES,
-        );
         let open = match node.get("/Count").map(|v| resolve_indirect(objs, v)) {
             None | Some(Value::Null) => true,
             Some(v) => match v.as_i64() {
@@ -1529,6 +1562,10 @@ fn extract_outlines_from_objects(
         };
         if level <= MAX_OUTLINE_DEPTH as u64 {
             if outline.len() < MAX_OUTLINE_ITEMS {
+                let disp_title = bounded_utf8_str(
+                    qpdf_text_slice(title_val).unwrap_or_default(),
+                    MAX_OUTLINE_TITLE_BYTES,
+                );
                 let mut entry = serde_json::Map::new();
                 entry.insert("title".into(), Value::String(disp_title));
                 entry.insert("level".into(), json!(level));
@@ -1546,13 +1583,29 @@ fn extract_outlines_from_objects(
             if level > MAX_EVIDENCE_DEPTH || evidence_items.len() >= MAX_EVIDENCE_ITEMS {
                 evidence_ok = false;
             } else if let Some(dhash) = dest_hash_opt {
-                evidence_items.push(json!({
-                    "l": level,
-                    "o": open,
-                    "t": hex_hash(raw_title.as_bytes()),
-                    "p": page_opt,
-                    "d": dhash,
-                }));
+                let title_ptr = std::ptr::from_ref(title_val) as usize;
+                let title_hash = if let Some(cached) = title_hash_cache.get(&title_ptr) {
+                    cached.clone()
+                } else if raw_title.len() > title_hash_budget {
+                    title_hash_cache.insert(title_ptr, None);
+                    None
+                } else {
+                    title_hash_budget -= raw_title.len();
+                    let h = Some(hex_hash(raw_title.as_bytes()));
+                    title_hash_cache.insert(title_ptr, h.clone());
+                    h
+                };
+                if let Some(thash) = title_hash {
+                    evidence_items.push(json!({
+                        "l": level,
+                        "o": open,
+                        "t": thash,
+                        "p": page_opt,
+                        "d": dhash,
+                    }));
+                } else {
+                    evidence_ok = false;
+                }
             } else {
                 evidence_ok = false;
             }
@@ -2919,6 +2972,91 @@ mod tests {
     }
 
     #[test]
+    fn outline_title_and_named_dest_bounds() {
+        use super::{Control, MAX_OUTLINE_TITLE_BYTES};
+        let pages = json!([{"object": "3 0 R", "pageposfrom1": 1}]);
+
+        // 1. 500 bookmarks referencing one shared indirect 100 KiB /Title succeed via memoization,
+        //    whereas a single 2 MiB title exceeds the 1 MiB hashing cap and omits evidence.
+        let big_title = format!("u:{}", "t".repeat(100 * 1024));
+        let mut shared_titles = serde_json::Map::new();
+        shared_titles.insert("trailer".into(), json!({"value": {"/Root": "1 0 R"}}));
+        shared_titles.insert("obj:1 0 R".into(), json!({"value": {"/Outlines": "5 0 R"}}));
+        shared_titles.insert("obj:5 0 R".into(), json!({"value": {"/First": "10 0 R"}}));
+        shared_titles.insert("obj:9 0 R".into(), json!({"value": big_title}));
+        for i in 0..500 {
+            let oid = 10 + i;
+            let mut d = serde_json::Map::new();
+            d.insert("/Title".into(), json!("9 0 R"));
+            d.insert("/Dest".into(), json!(["3 0 R", "/Fit"]));
+            if i + 1 < 500 {
+                d.insert("/Next".into(), json!(format!("{} 0 R", oid + 1)));
+            }
+            shared_titles.insert(format!("obj:{oid} 0 R"), json!({"value": Value::Object(d)}));
+        }
+        let shared_ext =
+            extract_outlines_from_value(&Value::Object(shared_titles), &pages, &Control::default())
+                .unwrap();
+        assert!(shared_ext.bookmarks_evidence.is_some());
+        assert_eq!(
+            shared_ext.outline[0]["title"].as_str().unwrap().len(),
+            MAX_OUTLINE_TITLE_BYTES
+        );
+
+        let oversized_title = json!({
+            "trailer": {"value": {"/Root": "1 0 R"}},
+            "obj:1 0 R": {"value": {"/Outlines": "5 0 R"}},
+            "obj:5 0 R": {"value": {"/First": "6 0 R"}},
+            "obj:6 0 R": {"value": {"/Title": format!("u:{}", "z".repeat(2 * 1024 * 1024)), "/Dest": ["3 0 R", "/Fit"]}}
+        });
+        let over_ext =
+            extract_outlines_from_value(&oversized_title, &pages, &Control::default()).unwrap();
+        assert_eq!(
+            over_ext.outline[0]["title"].as_str().unwrap().len(),
+            MAX_OUTLINE_TITLE_BYTES
+        );
+        assert!(over_ext.bookmarks_evidence.is_none());
+
+        // 2. Repeated indirect key in /Names /Dests is flagged incomplete without repeated hashing,
+        //    and cancellation inside a large /Names leaf aborts cleanly with TIMEOUT.
+        let mut repeated_names = Vec::new();
+        for _ in 0..20 {
+            repeated_names.push(json!("9 0 R"));
+            repeated_names.push(json!(["3 0 R", "/Fit"]));
+        }
+        let dup_names_doc = json!({
+            "trailer": {"value": {"/Root": "1 0 R"}},
+            "obj:1 0 R": {"value": {"/Outlines": "5 0 R", "/Names": {"/Dests": {"/Names": repeated_names}}}},
+            "obj:9 0 R": {"value": format!("u:{}", "k".repeat(64 * 1024))},
+            "obj:5 0 R": {"value": {"/First": "6 0 R"}},
+            "obj:6 0 R": {"value": {"/Title": "u:N", "/Dest": "9 0 R"}}
+        });
+        let dup_ext =
+            extract_outlines_from_value(&dup_names_doc, &pages, &Control::default()).unwrap();
+        assert!(dup_ext.bookmarks_evidence.is_none());
+
+        let mut big_leaf = Vec::new();
+        for i in 0..1000 {
+            big_leaf.push(json!(format!("u:K{i}")));
+            big_leaf.push(json!(["3 0 R", "/Fit"]));
+        }
+        let cancel_doc = json!({
+            "trailer": {"value": {"/Root": "1 0 R"}},
+            "obj:1 0 R": {"value": {"/Outlines": "5 0 R", "/Names": {"/Dests": {"/Names": big_leaf}}}},
+            "obj:5 0 R": {"value": {"/First": "6 0 R"}},
+            "obj:6 0 R": {"value": {"/Title": "u:N", "/Dest": "u:K1"}}
+        });
+        let control = Control::default();
+        control
+            .cancelled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let err = extract_outlines_from_value(&cancel_doc, &pages, &control)
+            .err()
+            .map(|e| e.0);
+        assert_eq!(err, Some("TIMEOUT"));
+    }
+
+    #[test]
     fn resource_counts_cache_cycles_budget_and_cancellation() {
         use super::{Control, MAX_FORM_DEPTH, MAX_FORMS_PER_PAGE, ResourceCounter};
         use std::sync::atomic::Ordering;
@@ -2959,7 +3097,7 @@ mod tests {
             Some((2, 0))
         );
 
-        // Many distinct page resource dicts pointing to one large shared Form (200 fonts)
+        // Many distinct indirect page resource dicts pointing to one large shared Form (200 fonts)
         // must still charge work budget on cache hits and cap retained cache entries.
         let mut big_fonts = serde_json::Map::new();
         let mut many_pages = serde_json::Map::new();
@@ -2977,9 +3115,14 @@ mod tests {
         );
         for p in 0..20 {
             let pid = 100 + p;
+            let res_id = 200 + p;
             many_pages.insert(
                 format!("obj:{pid} 0 R"),
-                json!({"value": {"/Resources": {"/XObject": {"/Fm": "12 0 R"}}}}),
+                json!({"value": {"/Resources": format!("{res_id} 0 R")}}),
+            );
+            many_pages.insert(
+                format!("obj:{res_id} 0 R"),
+                json!({"value": {"/XObject": {"/Fm": "12 0 R"}}}),
             );
         }
         let many_objs = Value::Object(many_pages);
@@ -3004,9 +3147,28 @@ mod tests {
                 other => panic!("unexpected result: {other:?}"),
             }
         }
-        assert!((1..5).contains(&counted), "counted={counted}");
+        assert!((1..=5).contains(&counted), "counted={counted}");
         assert!(skipped >= 15, "skipped={skipped}");
-        assert!(capped_rc.cached_entries <= 500);
+        assert!(capped_rc.cached_entries > 250 && capped_rc.cached_entries <= 500);
+
+        let mut cap_only_rc = ResourceCounter::with_limits(20_000, 500);
+        for (p, r) in page_ids.iter().enumerate() {
+            let pid = 100 + p;
+            let pr = page_ref(r);
+            assert_eq!(
+                cap_only_rc
+                    .count_page(
+                        &pr,
+                        &many_objs[format!("obj:{pid} 0 R")]["value"],
+                        &many_objs,
+                        &control,
+                    )
+                    .unwrap(),
+                Some((200, 0))
+            );
+        }
+        assert!(cap_only_rc.cached_entries > 250 && cap_only_rc.cached_entries <= 500);
+        assert_eq!(cap_only_rc.res_cache.len(), 1);
 
         // Exhausting budget omits counts cleanly instead of returning 0/0.
         let mut exhausted = ResourceCounter::new(2);
@@ -3022,8 +3184,11 @@ mod tests {
             None
         );
 
-        // Depth limit order independence: shared 2-level Form F reached at depth 31 (omitted)
-        // on Page A vs depth 0 (counted) on Page B yields identical results in both orders.
+        // Depth limit order independence at the exact cache boundary:
+        // shared 2-level Form 900 (rel_form_depth = 1) is reached at:
+        // - depth 31 (via 31-form chain -> 31 + 1 + 1 = 33 > 32 -> rejected on cache check)
+        // - depth 30 (via 30-form chain -> 30 + 1 + 1 = 32 <= 32 -> accepted)
+        // - depth 0 (direct -> 0 + 1 + 1 = 2 <= 32 -> accepted)
         let mut depth_map = serde_json::Map::new();
         depth_map.insert(
             "obj:900 0 R".into(),
@@ -3037,9 +3202,21 @@ mod tests {
             "obj:902 0 R".into(),
             json!({"value": {"/Subtype": "/Type1"}}),
         );
-        for d in 0..MAX_FORM_DEPTH {
+        for d in 0..(MAX_FORM_DEPTH - 1) {
             let oid = 500 + d;
-            let next_target = if d + 1 == MAX_FORM_DEPTH {
+            let next_target = if d + 1 == MAX_FORM_DEPTH - 1 {
+                "900 0 R".to_string()
+            } else {
+                format!("{} 0 R", oid + 1)
+            };
+            depth_map.insert(
+                format!("obj:{oid} 0 R"),
+                json!({"stream": {"dict": {"/Subtype": "/Form", "/Resources": {"/XObject": {"/Next": next_target}}}}}),
+            );
+        }
+        for d in 0..(MAX_FORM_DEPTH - 2) {
+            let oid = 600 + d;
+            let next_target = if d + 1 == MAX_FORM_DEPTH - 2 {
                 "900 0 R".to_string()
             } else {
                 format!("{} 0 R", oid + 1)
@@ -3051,14 +3228,18 @@ mod tests {
         }
         depth_map.insert(
             "obj:1 0 R".into(),
-            json!({"value": {"/Resources": {"/XObject": {"/Chain": "500 0 R"}}}}),
+            json!({"value": {"/Resources": {"/XObject": {"/ChainFail": "500 0 R"}}}}),
         );
         depth_map.insert(
             "obj:2 0 R".into(),
+            json!({"value": {"/Resources": {"/XObject": {"/ChainPass": "600 0 R"}}}}),
+        );
+        depth_map.insert(
+            "obj:3 0 R".into(),
             json!({"value": {"/Resources": {"/XObject": {"/Direct": "900 0 R"}}}}),
         );
         let depth_objs = Value::Object(depth_map);
-        let run_order = |order: [&str; 2]| -> Vec<Option<(usize, usize)>> {
+        let run_order = |order: [&str; 3]| -> Vec<Option<(usize, usize)>> {
             let mut rc = ResourceCounter::new(50_000);
             order
                 .into_iter()
@@ -3073,8 +3254,14 @@ mod tests {
                 })
                 .collect()
         };
-        assert_eq!(run_order(["1 0 R", "2 0 R"]), vec![None, Some((1, 0))]);
-        assert_eq!(run_order(["2 0 R", "1 0 R"]), vec![Some((1, 0)), None]);
+        assert_eq!(
+            run_order(["1 0 R", "2 0 R", "3 0 R"]),
+            vec![None, Some((1, 0)), Some((1, 0))]
+        );
+        assert_eq!(
+            run_order(["3 0 R", "2 0 R", "1 0 R"]),
+            vec![Some((1, 0)), Some((1, 0)), None]
+        );
 
         // MAX_FORMS_PER_PAGE order independence: shared Form G with 100 subforms on Page A (with
         // 200 other forms -> > 256 -> omitted) vs Page B alone (<= 256 -> counted).
@@ -3191,6 +3378,34 @@ mod tests {
                 true
             )
         );
+
+        let non_dict_parent = json!({
+            "pages": [
+                {"object": "1 0 R", "pageposfrom1": 1},
+                {"object": "2 0 R", "pageposfrom1": 2}
+            ],
+            "qpdf": [{}, {
+                "obj:1 0 R": {"value": {"/Parent": "99 0 R"}},
+                "obj:2 0 R": {"value": {"/Parent": "98 0 R"}},
+                "obj:99 0 R": {"value": 42},
+                "obj:98 0 R": {"value": [1, 2]}
+            }]
+        });
+        assert_eq!(
+            extract_pages_from_value(
+                &non_dict_parent,
+                &non_dict_parent["qpdf"][1],
+                &super::Control::default()
+            )
+            .unwrap(),
+            (
+                vec![
+                    json!({"pageNumber": 1, "rotation": 0, "annotationCount": 0}),
+                    json!({"pageNumber": 2, "rotation": 0, "annotationCount": 0}),
+                ],
+                true
+            )
+        );
     }
 
     #[test]
@@ -3240,6 +3455,21 @@ mod tests {
         let too_many = json!({"qpdf": [{}, Value::Object(many_objs)]});
         assert_eq!(
             extract_page_refs(&too_many, &too_many["qpdf"][1], &Control::default())
+                .err()
+                .map(|e| e.0),
+            Some("LIMIT_EXCEEDED")
+        );
+
+        let wide_kids: Vec<Value> = (0..10_001).map(|_| json!("20 0 R")).collect();
+        let wide_tree = json!({
+            "qpdf": [{}, {
+                "trailer": {"value": {"/Root": "1 0 R"}},
+                "obj:1 0 R": {"value": {"/Pages": "2 0 R"}},
+                "obj:2 0 R": {"value": {"/Type": "/Pages", "/Kids": wide_kids}}
+            }]
+        });
+        assert_eq!(
+            extract_page_refs(&wide_tree, &wide_tree["qpdf"][1], &Control::default())
                 .err()
                 .map(|e| e.0),
             Some("LIMIT_EXCEEDED")
