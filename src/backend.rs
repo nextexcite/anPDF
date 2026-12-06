@@ -101,8 +101,10 @@ pub fn compress_deadline_targeted(input_bytes: u64, targeted: bool) -> Duration 
 const MAX_JSON_OBJECTS: usize = 200_000;
 const MAX_WALK_NODES: usize = 2_000_000;
 const MAX_RESOURCE_WORK: usize = 250_000;
+const MAX_CACHED_RESOURCE_ENTRIES: usize = 50_000;
 const MAX_FORM_DEPTH: usize = 32;
 const MAX_FORMS_PER_PAGE: usize = 256;
+const MAX_PAGE_TREE_NODES: usize = 10_000;
 pub const MAX_OUTLINE_ITEMS: usize = 1_000;
 pub const MAX_OUTLINE_DEPTH: usize = 32;
 const MAX_OUTLINE_TITLE_BYTES: usize = 4_096;
@@ -111,6 +113,9 @@ const MAX_EVIDENCE_ITEMS: usize = 2_000;
 const MAX_EVIDENCE_DEPTH: u64 = 256;
 const MAX_EVIDENCE_BYTES: usize = 256 * 1024;
 const MAX_NAMED_DEST_WORK: usize = 50_000;
+const MAX_DEST_CANON_BYTES: usize = 8_192;
+const MAX_DEST_CANON_NODES: usize = 1_024;
+const MAX_OUTLINE_CANON_BUDGET: usize = 256 * 1024;
 
 #[cfg(target_os = "macos")]
 pub(crate) fn child_rss_exceeded(pid: i32, limit: u64) -> bool {
@@ -779,29 +784,43 @@ fn resolve_indirect<'a>(objs: &'a Value, mut v: &'a Value) -> &'a Value {
     }
     v
 }
-fn inherited_attr_with_ref<'a>(
-    objs: &'a Value,
-    start: &'a Value,
-    key: &str,
-) -> Option<(Option<&'a str>, &'a Value)> {
-    let mut cur = Some(start);
+enum InheritedAttr<'a> {
+    Found(Option<&'a str>, &'a Value),
+    Absent,
+    Indeterminate,
+}
+fn inherited_attr_checked<'a>(objs: &'a Value, start: &'a Value, key: &str) -> InheritedAttr<'a> {
+    let mut cur = start;
     let mut seen = Vec::new();
     for _ in 0..32 {
-        let dict = cur?;
-        if let Some(v) = dict.get(key) {
-            return Some((v.as_str().filter(|s| is_indirect_ref(s)), v));
+        if let Some(v) = cur.get(key) {
+            return InheritedAttr::Found(v.as_str().filter(|s| is_indirect_ref(s)), v);
         }
-        let parent_ref = dict.get("/Parent").and_then(Value::as_str)?;
+        let Some(parent_val) = cur.get("/Parent") else {
+            return InheritedAttr::Absent;
+        };
+        if parent_val.is_null() {
+            return InheritedAttr::Absent;
+        }
+        let Some(parent_ref) = parent_val.as_str().filter(|s| is_indirect_ref(s)) else {
+            return InheritedAttr::Indeterminate;
+        };
         if seen.contains(&parent_ref) {
-            return None;
+            return InheritedAttr::Indeterminate;
         }
         seen.push(parent_ref);
-        cur = resolve_obj(objs, parent_ref);
+        let Some(next) = resolve_obj(objs, parent_ref) else {
+            return InheritedAttr::Indeterminate;
+        };
+        cur = next;
     }
-    None
+    InheritedAttr::Indeterminate
 }
 fn inherited_attr<'a>(objs: &'a Value, start: &'a Value, key: &str) -> Option<&'a Value> {
-    inherited_attr_with_ref(objs, start, key).map(|(_, v)| v)
+    match inherited_attr_checked(objs, start, key) {
+        InheritedAttr::Found(_, v) => Some(v),
+        InheritedAttr::Absent | InheritedAttr::Indeterminate => None,
+    }
 }
 fn qpdf_text(v: &Value) -> Option<String> {
     let s = v.as_str()?;
@@ -853,9 +872,121 @@ fn extract_metadata(objs: &Value) -> Value {
     }
     Value::Object(map)
 }
+struct PageRef<'a> {
+    object: Option<&'a str>,
+    dict: Option<&'a Value>,
+    page_num: u64,
+    label: Option<&'a str>,
+    images: Option<&'a [Value]>,
+}
+
+fn extract_page_refs<'a>(
+    v: &'a Value,
+    objs: &'a Value,
+    control: &Control,
+) -> Result<Vec<PageRef<'a>>> {
+    if let Some(pages) = v.get("pages").and_then(Value::as_array) {
+        if pages.len() > 2000 {
+            return Err(Error("LIMIT_EXCEEDED", None));
+        }
+        return Ok(pages
+            .iter()
+            .enumerate()
+            .map(|(idx, p)| {
+                let obj = p["object"].as_str();
+                PageRef {
+                    object: obj,
+                    dict: obj.and_then(|r| resolve_obj(objs, r)),
+                    page_num: p["pageposfrom1"].as_u64().unwrap_or((idx + 1) as u64),
+                    label: p["label"].as_str(),
+                    images: p["images"].as_array().map(Vec::as_slice),
+                }
+            })
+            .collect());
+    }
+    if !objs.is_object() {
+        return Err(Error("PRESERVATION_UNKNOWN", None));
+    }
+    let root_ref = objs
+        .get("trailer")
+        .and_then(|t| t.get("value"))
+        .and_then(|t| t.get("/Root"))
+        .and_then(Value::as_str)
+        .filter(|s| is_indirect_ref(s))
+        .ok_or(Error("INVALID_PDF", None))?;
+    let catalog = resolve_obj(objs, root_ref)
+        .and_then(Value::as_object)
+        .ok_or(Error("INVALID_PDF", None))?;
+    let pages_root = catalog
+        .get("/Pages")
+        .filter(|v| !v.is_null())
+        .ok_or(Error("INVALID_PDF", None))?;
+
+    let mut stack: Vec<(Option<&'a str>, &'a Value)> = vec![(
+        pages_root.as_str().filter(|s| is_indirect_ref(s)),
+        pages_root,
+    )];
+    let mut visited_nodes = std::collections::HashSet::new();
+    let mut seen_page_refs = std::collections::HashSet::new();
+    let mut walked = 0usize;
+    let mut leaves = Vec::new();
+
+    while let Some((maybe_ref, val)) = stack.pop() {
+        walked += 1;
+        if walked.is_multiple_of(256) {
+            control.check()?;
+        }
+        if walked > MAX_PAGE_TREE_NODES {
+            return Err(Error("LIMIT_EXCEEDED", None));
+        }
+        let dict_val = if let Some(r) = maybe_ref {
+            resolve_obj(objs, r)
+        } else if val.is_object() {
+            Some(val)
+        } else {
+            None
+        }
+        .ok_or(Error("INVALID_PDF", None))?;
+        let dict = dict_val.as_object().ok_or(Error("INVALID_PDF", None))?;
+        let ty = dict.get("/Type").and_then(Value::as_str);
+        let is_pages = ty == Some("/Pages") || (ty != Some("/Page") && dict.contains_key("/Kids"));
+        if is_pages {
+            if !visited_nodes.insert(std::ptr::from_ref(dict_val) as usize) {
+                return Err(Error("INVALID_PDF", None));
+            }
+            if let Some(kids_val) = dict.get("/Kids").filter(|v| !v.is_null()) {
+                let kids = resolve_indirect(objs, kids_val)
+                    .as_array()
+                    .ok_or(Error("INVALID_PDF", None))?;
+                for kid in kids.iter().rev() {
+                    let kid_ref = kid.as_str().filter(|s| is_indirect_ref(s));
+                    stack.push((kid_ref, kid));
+                }
+            }
+        } else {
+            if let Some(r) = maybe_ref
+                && !seen_page_refs.insert(r)
+            {
+                return Err(Error("INVALID_PDF", None));
+            }
+            if leaves.len() >= 2000 {
+                return Err(Error("LIMIT_EXCEEDED", None));
+            }
+            leaves.push(PageRef {
+                object: maybe_ref,
+                dict: Some(dict_val),
+                page_num: (leaves.len() + 1) as u64,
+                label: None,
+                images: None,
+            });
+        }
+    }
+    Ok(leaves)
+}
+
 enum ResolvedDest {
-    Page(u64, Option<Vec<u8>>),
-    Action(Option<Vec<u8>>),
+    Page(u64, Option<String>),
+    Action(Option<String>),
     None,
     Broken,
 }
@@ -873,10 +1004,47 @@ struct NamedDests<'a> {
     complete: bool,
 }
 
-fn canonical_static_value(v: &Value, depth: usize, out: &mut Vec<u8>) -> Option<()> {
-    if depth > 16 || out.len() > 8192 {
+struct BoundedBuf<'a> {
+    buf: Vec<u8>,
+    limit: usize,
+    shared_budget: &'a mut usize,
+}
+
+impl std::io::Write for BoundedBuf<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "destination canonicalization byte limit exceeded",
+            ));
+        }
+        if *self.shared_budget < data.len() {
+            *self.shared_budget = 0;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "outline canonicalization budget exceeded",
+            ));
+        }
+        *self.shared_budget -= data.len();
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn canonical_static_value(
+    v: &Value,
+    depth: usize,
+    nodes: &mut usize,
+    out: &mut BoundedBuf<'_>,
+) -> Option<()> {
+    use std::io::Write as _;
+    if depth > 16 || *nodes == 0 {
         return None;
     }
+    *nodes -= 1;
     match v {
         Value::Null | Value::Bool(_) | Value::Number(_) => {
             serde_json::to_writer(&mut *out, v).ok()?;
@@ -888,31 +1056,96 @@ fn canonical_static_value(v: &Value, depth: usize, out: &mut Vec<u8>) -> Option<
             serde_json::to_writer(&mut *out, s).ok()?;
         }
         Value::Array(arr) => {
-            out.push(b'[');
+            if arr.len() > *nodes {
+                return None;
+            }
+            out.write_all(b"[").ok()?;
             for (i, item) in arr.iter().enumerate() {
                 if i > 0 {
-                    out.push(b',');
+                    out.write_all(b",").ok()?;
                 }
-                canonical_static_value(item, depth + 1, out)?;
+                canonical_static_value(item, depth + 1, nodes, out)?;
             }
-            out.push(b']');
+            out.write_all(b"]").ok()?;
         }
         Value::Object(map) => {
+            if map.len() > *nodes {
+                return None;
+            }
             let mut keys: Vec<&String> = map.keys().collect();
             keys.sort();
-            out.push(b'{');
+            out.write_all(b"{").ok()?;
             for (i, k) in keys.iter().enumerate() {
                 if i > 0 {
-                    out.push(b',');
+                    out.write_all(b",").ok()?;
                 }
                 serde_json::to_writer(&mut *out, *k).ok()?;
-                out.push(b':');
-                canonical_static_value(&map[*k], depth + 1, out)?;
+                out.write_all(b":").ok()?;
+                canonical_static_value(&map[*k], depth + 1, nodes, out)?;
             }
-            out.push(b'}');
+            out.write_all(b"}").ok()?;
         }
     }
     Some(())
+}
+
+fn canonical_static_slice(
+    items: &[Value],
+    depth: usize,
+    nodes: &mut usize,
+    out: &mut BoundedBuf<'_>,
+) -> Option<()> {
+    use std::io::Write as _;
+    if depth > 16 || *nodes == 0 {
+        return None;
+    }
+    *nodes -= 1;
+    if items.len() > *nodes {
+        return None;
+    }
+    out.write_all(b"[").ok()?;
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.write_all(b",").ok()?;
+        }
+        canonical_static_value(item, depth + 1, nodes, out)?;
+    }
+    out.write_all(b"]").ok()?;
+    Some(())
+}
+
+enum CanonTarget<'a> {
+    Value(&'a Value),
+    Slice(&'a [Value], usize),
+}
+
+fn canonical_hash_cached(
+    target: CanonTarget<'_>,
+    shared_budget: &mut usize,
+    cache: &mut std::collections::HashMap<usize, Option<String>>,
+) -> Option<String> {
+    let key = match target {
+        CanonTarget::Value(v) => std::ptr::from_ref(v) as usize,
+        CanonTarget::Slice(_, k) => k,
+    };
+    if let Some(cached) = cache.get(&key) {
+        return cached.clone();
+    }
+    let mut writer = BoundedBuf {
+        buf: Vec::new(),
+        limit: MAX_DEST_CANON_BYTES,
+        shared_budget,
+    };
+    let mut nodes = MAX_DEST_CANON_NODES;
+    let ok = match target {
+        CanonTarget::Value(v) => canonical_static_value(v, 0, &mut nodes, &mut writer).is_some(),
+        CanonTarget::Slice(items, _) => {
+            canonical_static_slice(items, 0, &mut nodes, &mut writer).is_some()
+        }
+    };
+    let digest = ok.then(|| hex_hash(&writer.buf));
+    cache.insert(key, digest.clone());
+    digest
 }
 
 fn collect_named_dests<'a>(
@@ -940,9 +1173,8 @@ fn collect_named_dests<'a>(
                     return Ok(dests);
                 }
                 budget -= 1;
-                let norm = k.trim_start_matches('/').to_string();
+                // /Catalog /Dests maps PDF Name objects (keys starting with '/').
                 dests.name_dests.insert(k.clone(), v);
-                dests.name_dests.entry(norm).or_insert(v);
             }
         } else if !dests_entry.is_null() {
             dests.complete = false;
@@ -991,14 +1223,9 @@ fn collect_named_dests<'a>(
                         break;
                     }
                     budget -= 1;
+                    // /Catalog /Names /Dests maps PDF string objects (qpdf "u:" / "b:").
                     if let Some(raw_key) = resolve_indirect(objs, &chunk[0]).as_str() {
                         dests.string_dests.insert(raw_key.to_string(), &chunk[1]);
-                        if let Some(stripped) = raw_key.strip_prefix("u:") {
-                            dests
-                                .string_dests
-                                .entry(stripped.to_string())
-                                .or_insert(&chunk[1]);
-                        }
                     }
                 }
             }
@@ -1016,12 +1243,16 @@ fn collect_named_dests<'a>(
     Ok(dests)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_explicit_dest<'a>(
     objs: &'a Value,
     val: &'a Value,
     page_by_obj: &std::collections::HashMap<&str, u64>,
     named_dests: &mut Option<NamedDests<'a>>,
     catalog: Option<&'a serde_json::Map<String, Value>>,
+    need_evidence: bool,
+    canon_budget: &mut usize,
+    dest_hash_cache: &mut std::collections::HashMap<usize, Option<String>>,
     control: &Control,
 ) -> Result<ResolvedDest> {
     let mut cur = resolve_indirect(objs, val);
@@ -1036,19 +1267,10 @@ fn resolve_explicit_dest<'a>(
         let Some(nd) = named_dests.as_ref() else {
             return Ok(ResolvedDest::Broken);
         };
-        let found = if let Some(bare) = key.strip_prefix('/') {
-            nd.name_dests
-                .get(key)
-                .or_else(|| nd.name_dests.get(bare))
-                .or_else(|| nd.string_dests.get(bare))
-                .copied()
+        let found = if key.starts_with('/') {
+            nd.name_dests.get(key).copied()
         } else {
-            let bare = key.strip_prefix("u:").unwrap_or(key);
-            nd.string_dests
-                .get(key)
-                .or_else(|| nd.string_dests.get(bare))
-                .or_else(|| nd.name_dests.get(bare))
-                .copied()
+            nd.string_dests.get(key).copied()
         };
         let Some(target) = found else {
             return Ok(ResolvedDest::Broken);
@@ -1070,60 +1292,114 @@ fn resolve_explicit_dest<'a>(
     let Some(&page_pos) = page_by_obj.get(first_ref) else {
         return Ok(ResolvedDest::Broken);
     };
-    let mut tail_bytes = Vec::new();
-    let tail_val = Value::Array(arr[1..].to_vec());
-    let static_tail = canonical_static_value(&tail_val, 0, &mut tail_bytes).map(|()| tail_bytes);
-    Ok(ResolvedDest::Page(page_pos, static_tail))
+    let dest_hash = if need_evidence {
+        canonical_hash_cached(
+            CanonTarget::Slice(&arr[1..], std::ptr::from_ref(cur) as usize),
+            canon_budget,
+            dest_hash_cache,
+        )
+    } else {
+        None
+    };
+    Ok(ResolvedDest::Page(page_pos, dest_hash))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_outline_dest<'a>(
     objs: &'a Value,
     node: &'a serde_json::Map<String, Value>,
     page_by_obj: &std::collections::HashMap<&str, u64>,
     named_dests: &mut Option<NamedDests<'a>>,
     catalog: Option<&'a serde_json::Map<String, Value>>,
+    need_evidence: bool,
+    canon_budget: &mut usize,
+    dest_hash_cache: &mut std::collections::HashMap<usize, Option<String>>,
     control: &Control,
 ) -> Result<ResolvedDest> {
-    if let Some(dest) = node.get("/Dest").filter(|v| !v.is_null()) {
-        return resolve_explicit_dest(objs, dest, page_by_obj, named_dests, catalog, control);
+    let dest_entry = node.get("/Dest").filter(|v| !v.is_null());
+    let action_entry = node.get("/A").filter(|v| !v.is_null());
+    if let (Some(dest), Some(_)) = (dest_entry, action_entry) {
+        return match resolve_explicit_dest(
+            objs,
+            dest,
+            page_by_obj,
+            named_dests,
+            catalog,
+            false,
+            canon_budget,
+            dest_hash_cache,
+            control,
+        )? {
+            ResolvedDest::Page(p, _) => Ok(ResolvedDest::Page(p, None)),
+            other => Ok(other),
+        };
     }
-    if let Some(action) = node.get("/A").filter(|v| !v.is_null()) {
+    if let Some(dest) = dest_entry {
+        return resolve_explicit_dest(
+            objs,
+            dest,
+            page_by_obj,
+            named_dests,
+            catalog,
+            need_evidence,
+            canon_budget,
+            dest_hash_cache,
+            control,
+        );
+    }
+    if let Some(action) = action_entry {
         let Some(act_val) = resolve_dict(objs, action) else {
             return Ok(ResolvedDest::Broken);
         };
         let Some(act) = act_val.as_object() else {
             return Ok(ResolvedDest::Broken);
         };
+        let has_next = act.get("/Next").is_some_and(|v| !v.is_null());
         if act.get("/S").and_then(Value::as_str) == Some("/GoTo") {
             let Some(d) = act.get("/D").filter(|v| !v.is_null()) else {
                 return Ok(ResolvedDest::Broken);
             };
-            return resolve_explicit_dest(objs, d, page_by_obj, named_dests, catalog, control);
+            let extra_keys = act
+                .keys()
+                .any(|k| !matches!(k.as_str(), "/Type" | "/S" | "/D"));
+            let want_hash = need_evidence && !has_next && !extra_keys;
+            let resolved = resolve_explicit_dest(
+                objs,
+                d,
+                page_by_obj,
+                named_dests,
+                catalog,
+                want_hash,
+                canon_budget,
+                dest_hash_cache,
+                control,
+            )?;
+            return Ok(match resolved {
+                ResolvedDest::Page(p, _) if !want_hash => ResolvedDest::Page(p, None),
+                other => other,
+            });
         }
-        if act.contains_key("/Next") {
+        if has_next || !need_evidence {
             return Ok(ResolvedDest::Action(None));
         }
-        let mut act_bytes = Vec::new();
-        let static_act = canonical_static_value(act_val, 0, &mut act_bytes).map(|()| act_bytes);
-        return Ok(ResolvedDest::Action(static_act));
+        let act_hash =
+            canonical_hash_cached(CanonTarget::Value(act_val), canon_budget, dest_hash_cache);
+        return Ok(ResolvedDest::Action(act_hash));
     }
     Ok(ResolvedDest::None)
 }
 
 fn extract_outlines_from_objects(
     objs: &Value,
-    pages: &Value,
+    pages: &[PageRef<'_>],
     control: &Control,
 ) -> Result<OutlineExtraction> {
     let mut page_by_obj = std::collections::HashMap::new();
-    if let Some(arr) = pages.as_array() {
-        for (idx, p) in arr.iter().enumerate() {
-            if let Some(obj) = p["object"].as_str() {
-                let pos = p["pageposfrom1"].as_u64().unwrap_or((idx + 1) as u64);
-                if (1..=2000).contains(&pos) {
-                    page_by_obj.insert(obj, pos);
-                }
-            }
+    for p in pages {
+        if let Some(obj) = p.object
+            && (1..=2000).contains(&p.page_num)
+        {
+            page_by_obj.insert(obj, p.page_num);
         }
     }
     let catalog = objs
@@ -1174,11 +1450,15 @@ fn extract_outlines_from_objects(
         });
     };
 
+    let empty_digest = hex_hash(&[]);
     let mut outline = Vec::new();
     let mut truncated = false;
     let mut evidence_items: Vec<Value> = Vec::new();
     let mut evidence_ok = true;
     let mut named_dests: Option<NamedDests<'_>> = None;
+    let mut canon_budget = MAX_OUTLINE_CANON_BUDGET;
+    let mut dest_hash_cache: std::collections::HashMap<usize, Option<String>> =
+        std::collections::HashMap::new();
     let mut visited = std::collections::HashSet::new();
     let mut stack: Vec<(u64, String)> = vec![(1, first_ref.to_string())];
     let mut walked = 0usize;
@@ -1220,18 +1500,31 @@ fn extract_outlines_from_objects(
             qpdf_text(title_val).unwrap_or_default(),
             MAX_OUTLINE_TITLE_BYTES,
         );
+        let open = match node.get("/Count").map(|v| resolve_indirect(objs, v)) {
+            None | Some(Value::Null) => true,
+            Some(v) => match v.as_i64() {
+                Some(c) => c >= 0,
+                None => {
+                    evidence_ok = false;
+                    true
+                }
+            },
+        };
         let dest = resolve_outline_dest(
             objs,
             node,
             &page_by_obj,
             &mut named_dests,
             Some(cat),
+            evidence_ok && level <= MAX_EVIDENCE_DEPTH && evidence_items.len() < MAX_EVIDENCE_ITEMS,
+            &mut canon_budget,
+            &mut dest_hash_cache,
             control,
         )?;
-        let (page_opt, dest_bytes_opt) = match &dest {
-            ResolvedDest::Page(p, bytes) => (Some(*p), bytes.as_deref()),
-            ResolvedDest::Action(bytes) => (None, bytes.as_deref()),
-            ResolvedDest::None => (None, Some(&[][..])),
+        let (page_opt, dest_hash_opt) = match dest {
+            ResolvedDest::Page(p, hash) => (Some(p), hash),
+            ResolvedDest::Action(hash) => (None, hash),
+            ResolvedDest::None => (None, Some(empty_digest.clone())),
             ResolvedDest::Broken => (None, None),
         };
         if level <= MAX_OUTLINE_DEPTH as u64 {
@@ -1252,12 +1545,13 @@ fn extract_outlines_from_objects(
         if evidence_ok {
             if level > MAX_EVIDENCE_DEPTH || evidence_items.len() >= MAX_EVIDENCE_ITEMS {
                 evidence_ok = false;
-            } else if let Some(dbytes) = dest_bytes_opt {
+            } else if let Some(dhash) = dest_hash_opt {
                 evidence_items.push(json!({
                     "l": level,
+                    "o": open,
                     "t": hex_hash(raw_title.as_bytes()),
                     "p": page_opt,
-                    "d": hex_hash(dbytes),
+                    "d": dhash,
                 }));
             } else {
                 evidence_ok = false;
@@ -1308,33 +1602,67 @@ fn extract_outlines_from_objects(
     })
 }
 
-#[derive(Clone)]
-struct CachedSubtree {
-    fonts: std::collections::BTreeSet<String>,
-    images: std::collections::BTreeSet<String>,
-    complete: bool,
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ResKey<'a> {
+    Indirect(&'a str),
+    Inline(usize),
 }
 
-struct SubtreeOutcome {
-    fonts: std::collections::BTreeSet<String>,
-    images: std::collections::BTreeSet<String>,
+struct CachedSubtree<'a> {
+    fonts: Vec<ResKey<'a>>,
+    images: Vec<ResKey<'a>>,
+    forms: Vec<ResKey<'a>>,
+    rel_form_depth: usize,
+}
+
+struct SubtreeOutcome<'a> {
+    fonts: std::collections::HashSet<ResKey<'a>>,
+    images: std::collections::HashSet<ResKey<'a>>,
+    forms: std::collections::HashSet<ResKey<'a>>,
+    rel_form_depth: usize,
     complete: bool,
     cacheable: bool,
 }
 
-struct ResourceCounter {
-    remaining_budget: usize,
-    ops: usize,
-    res_cache: std::collections::HashMap<String, CachedSubtree>,
-    form_cache: std::collections::HashMap<String, CachedSubtree>,
-    in_progress_res: std::collections::HashSet<String>,
-    in_progress_forms: std::collections::HashSet<String>,
+fn charge_fields(
+    remaining_budget: &mut usize,
+    ops: &mut usize,
+    units: usize,
+    control: &Control,
+) -> Result<bool> {
+    *ops = ops.saturating_add(1);
+    if ops.is_multiple_of(256) {
+        control.check()?;
+    }
+    if *remaining_budget < units {
+        *remaining_budget = 0;
+        return Ok(false);
+    }
+    *remaining_budget -= units;
+    Ok(true)
 }
 
-impl ResourceCounter {
+struct ResourceCounter<'a> {
+    remaining_budget: usize,
+    cached_entries: usize,
+    max_cached_entries: usize,
+    ops: usize,
+    res_cache: std::collections::HashMap<&'a str, CachedSubtree<'a>>,
+    form_cache: std::collections::HashMap<&'a str, CachedSubtree<'a>>,
+    in_progress_res: std::collections::HashSet<&'a str>,
+    in_progress_forms: std::collections::HashSet<ResKey<'a>>,
+}
+
+impl<'a> ResourceCounter<'a> {
     fn new(budget: usize) -> Self {
+        Self::with_limits(budget, MAX_CACHED_RESOURCE_ENTRIES)
+    }
+
+    fn with_limits(budget: usize, max_cached_entries: usize) -> Self {
         Self {
             remaining_budget: budget,
+            cached_entries: 0,
+            max_cached_entries,
             ops: 0,
             res_cache: std::collections::HashMap::new(),
             form_cache: std::collections::HashMap::new(),
@@ -1344,44 +1672,49 @@ impl ResourceCounter {
     }
 
     fn charge(&mut self, units: usize, control: &Control) -> Result<bool> {
-        self.ops = self.ops.saturating_add(1);
-        if self.ops.is_multiple_of(256) {
-            control.check()?;
-        }
-        if self.remaining_budget < units {
-            self.remaining_budget = 0;
-            return Ok(false);
-        }
-        self.remaining_budget -= units;
-        Ok(true)
+        charge_fields(&mut self.remaining_budget, &mut self.ops, units, control)
     }
 
     fn count_page(
         &mut self,
-        page: &Value,
-        dict: &Value,
-        objs: &Value,
+        page: &PageRef<'a>,
+        dict: &'a Value,
+        objs: &'a Value,
         control: &Control,
     ) -> Result<Option<(usize, usize)>> {
         control.check()?;
-        let mut images = std::collections::BTreeSet::new();
-        if let Some(page_images) = page["images"].as_array() {
+        let mut images = std::collections::HashSet::new();
+        if let Some(page_images) = page.images {
             if !self.charge(page_images.len().max(1), control)? {
                 return Ok(None);
             }
-            for (idx, img) in page_images.iter().enumerate() {
+            for img in page_images {
                 if let Some(obj_ref) = img["object"].as_str() {
-                    images.insert(format!("obj:{obj_ref}"));
+                    images.insert(ResKey::Indirect(obj_ref));
                 } else {
-                    images.insert(format!("page-img:{idx}"));
+                    images.insert(ResKey::Inline(std::ptr::from_ref(img) as usize));
                 }
             }
         }
-        let Some((res_ref, res_val)) = inherited_attr_with_ref(objs, dict, "/Resources") else {
-            return Ok(Some((0, images.len())));
+        let (res_ref, res_val) = match inherited_attr_checked(objs, dict, "/Resources") {
+            InheritedAttr::Found(r, v) => (r, v),
+            InheritedAttr::Absent => return Ok(Some((0, images.len()))),
+            InheritedAttr::Indeterminate => return Ok(None),
         };
         if res_val.is_null() {
             return Ok(Some((0, images.len())));
+        }
+        if images.is_empty()
+            && let Some(r) = res_ref
+            && let Some(cached) = self.res_cache.get(r)
+        {
+            if cached.rel_form_depth > MAX_FORM_DEPTH || cached.forms.len() > MAX_FORMS_PER_PAGE {
+                return Ok(None);
+            }
+            if !charge_fields(&mut self.remaining_budget, &mut self.ops, 1, control)? {
+                return Ok(None);
+            }
+            return Ok(Some((cached.fonts.len(), cached.images.len())));
         }
         let mut page_forms = std::collections::HashSet::new();
         let mut outcome =
@@ -1395,17 +1728,19 @@ impl ResourceCounter {
 
     fn walk_resources(
         &mut self,
-        objs: &Value,
-        res_ref: Option<&str>,
-        res_val: &Value,
+        objs: &'a Value,
+        res_ref: Option<&'a str>,
+        res_val: &'a Value,
         depth: usize,
-        page_forms: &mut std::collections::HashSet<String>,
+        page_forms: &mut std::collections::HashSet<ResKey<'a>>,
         control: &Control,
-    ) -> Result<SubtreeOutcome> {
+    ) -> Result<SubtreeOutcome<'a>> {
         if !self.charge(1, control)? {
             return Ok(SubtreeOutcome {
                 fonts: Default::default(),
                 images: Default::default(),
+                forms: Default::default(),
+                rel_form_depth: 0,
                 complete: false,
                 cacheable: false,
             });
@@ -1415,15 +1750,66 @@ impl ResourceCounter {
                 return Ok(SubtreeOutcome {
                     fonts: Default::default(),
                     images: Default::default(),
+                    forms: Default::default(),
+                    rel_form_depth: 0,
                     complete: true,
                     cacheable: false,
                 });
             }
             if let Some(cached) = self.res_cache.get(r) {
+                if depth.saturating_add(cached.rel_form_depth) > MAX_FORM_DEPTH {
+                    return Ok(SubtreeOutcome {
+                        fonts: Default::default(),
+                        images: Default::default(),
+                        forms: Default::default(),
+                        rel_form_depth: 0,
+                        complete: false,
+                        cacheable: false,
+                    });
+                }
+                let merge_cost = 1usize
+                    .saturating_add(cached.fonts.len())
+                    .saturating_add(cached.images.len())
+                    .saturating_add(cached.forms.len());
+                if !charge_fields(
+                    &mut self.remaining_budget,
+                    &mut self.ops,
+                    merge_cost,
+                    control,
+                )? {
+                    return Ok(SubtreeOutcome {
+                        fonts: Default::default(),
+                        images: Default::default(),
+                        forms: Default::default(),
+                        rel_form_depth: 0,
+                        complete: false,
+                        cacheable: false,
+                    });
+                }
+                for fk in &cached.forms {
+                    if !page_forms.contains(fk) {
+                        if page_forms.len() >= MAX_FORMS_PER_PAGE {
+                            return Ok(SubtreeOutcome {
+                                fonts: Default::default(),
+                                images: Default::default(),
+                                forms: Default::default(),
+                                rel_form_depth: 0,
+                                complete: false,
+                                cacheable: false,
+                            });
+                        }
+                        page_forms.insert(*fk);
+                    }
+                }
+                let fonts = cached.fonts.iter().copied().collect();
+                let images = cached.images.iter().copied().collect();
+                let forms = cached.forms.iter().copied().collect();
                 return Ok(SubtreeOutcome {
-                    fonts: cached.fonts.clone(),
-                    images: cached.images.clone(),
-                    complete: cached.complete,
+                    fonts,
+                    images,
+                    forms,
+                    rel_form_depth: cached.rel_form_depth,
+                    complete: true,
                     cacheable: true,
                 });
             }
@@ -1432,19 +1818,20 @@ impl ResourceCounter {
             return Ok(SubtreeOutcome {
                 fonts: Default::default(),
                 images: Default::default(),
+                forms: Default::default(),
+                rel_form_depth: 0,
                 complete: false,
                 cacheable: false,
             });
         };
         if let Some(r) = res_ref {
-            self.in_progress_res.insert(r.to_string());
+            self.in_progress_res.insert(r);
         }
 
-        let scope = res_ref
-            .map(|r| format!("res:{r}"))
-            .unwrap_or_else(|| format!("d{depth}"));
-        let mut fonts = std::collections::BTreeSet::new();
-        let mut images = std::collections::BTreeSet::new();
+        let mut fonts = std::collections::HashSet::new();
+        let mut images = std::collections::HashSet::new();
+        let mut forms = std::collections::HashSet::new();
+        let mut rel_form_depth = 0usize;
         let mut complete = true;
         let mut cacheable = true;
 
@@ -1456,6 +1843,8 @@ impl ResourceCounter {
                 return Ok(SubtreeOutcome {
                     fonts,
                     images,
+                    forms,
+                    rel_form_depth: 0,
                     complete: false,
                     cacheable: false,
                 });
@@ -1467,15 +1856,17 @@ impl ResourceCounter {
                 return Ok(SubtreeOutcome {
                     fonts,
                     images,
+                    forms,
+                    rel_form_depth: 0,
                     complete: false,
                     cacheable: false,
                 });
             }
-            for (name, fval) in font_map {
+            for fval in font_map.values() {
                 if let Some(fref) = fval.as_str().filter(|s| is_indirect_ref(s)) {
-                    fonts.insert(format!("obj:{fref}"));
+                    fonts.insert(ResKey::Indirect(fref));
                 } else if fval.is_object() {
-                    fonts.insert(format!("inline:{scope}:{name}"));
+                    fonts.insert(ResKey::Inline(std::ptr::from_ref(fval) as usize));
                 }
             }
         }
@@ -1488,6 +1879,8 @@ impl ResourceCounter {
                 return Ok(SubtreeOutcome {
                     fonts,
                     images,
+                    forms,
+                    rel_form_depth: 0,
                     complete: false,
                     cacheable: false,
                 });
@@ -1499,61 +1892,101 @@ impl ResourceCounter {
                 return Ok(SubtreeOutcome {
                     fonts,
                     images,
+                    forms,
+                    rel_form_depth: 0,
                     complete: false,
                     cacheable: false,
                 });
             }
-            for (name, xval) in xobj_map {
+            for xval in xobj_map.values() {
                 let Some(xd) = resolve_dict(objs, xval) else {
                     complete = false;
+                    cacheable = false;
                     break;
                 };
                 let subtype = xd.get("/Subtype").and_then(Value::as_str);
                 if subtype == Some("/Image") || xd.get("/ImageMask") == Some(&Value::Bool(true)) {
                     if let Some(xref) = xval.as_str().filter(|s| is_indirect_ref(s)) {
-                        images.insert(format!("obj:{xref}"));
+                        images.insert(ResKey::Indirect(xref));
                     } else {
-                        images.insert(format!("inline:{scope}:{name}"));
+                        images.insert(ResKey::Inline(std::ptr::from_ref(xval) as usize));
                     }
                 } else if subtype == Some("/Form") {
                     let form_ref = xval.as_str().filter(|s| is_indirect_ref(s));
                     let form_key = form_ref
-                        .map(|r| format!("obj:{r}"))
-                        .unwrap_or_else(|| format!("inline:{scope}:{name}"));
+                        .map(ResKey::Indirect)
+                        .unwrap_or_else(|| ResKey::Inline(std::ptr::from_ref(xval) as usize));
                     if self.in_progress_forms.contains(&form_key) {
                         cacheable = false;
                         continue;
                     }
-                    if let Some(r) = form_ref
-                        && self.form_cache.contains_key(r)
-                    {
-                        if !self.charge(1, control)? {
-                            complete = false;
-                            break;
-                        }
-                        let cached = &self.form_cache[r];
-                        if !cached.complete {
-                            complete = false;
-                            break;
-                        }
-                        fonts.extend(cached.fonts.iter().cloned());
-                        images.extend(cached.images.iter().cloned());
-                        continue;
-                    }
-                    if page_forms.len() >= MAX_FORMS_PER_PAGE && !page_forms.contains(&form_key) {
+                    if depth >= MAX_FORM_DEPTH {
                         complete = false;
                         cacheable = false;
                         break;
                     }
-                    if depth >= MAX_FORM_DEPTH {
-                        complete = false;
-                        break;
+                    if !page_forms.contains(&form_key) {
+                        if page_forms.len() >= MAX_FORMS_PER_PAGE {
+                            complete = false;
+                            cacheable = false;
+                            break;
+                        }
+                        page_forms.insert(form_key);
                     }
-                    page_forms.insert(form_key.clone());
+                    forms.insert(form_key);
+                    rel_form_depth = rel_form_depth.max(1);
+
+                    if let Some(r) = form_ref
+                        && let Some(cached) = self.form_cache.get(r)
+                    {
+                        if depth
+                            .saturating_add(1)
+                            .saturating_add(cached.rel_form_depth)
+                            > MAX_FORM_DEPTH
+                        {
+                            complete = false;
+                            cacheable = false;
+                            break;
+                        }
+                        let merge_cost = 1usize
+                            .saturating_add(cached.fonts.len())
+                            .saturating_add(cached.images.len())
+                            .saturating_add(cached.forms.len());
+                        if !charge_fields(
+                            &mut self.remaining_budget,
+                            &mut self.ops,
+                            merge_cost,
+                            control,
+                        )? {
+                            complete = false;
+                            cacheable = false;
+                            break;
+                        }
+                        let mut exceeded = false;
+                        for fk in &cached.forms {
+                            if !page_forms.contains(fk) {
+                                if page_forms.len() >= MAX_FORMS_PER_PAGE {
+                                    exceeded = true;
+                                    break;
+                                }
+                                page_forms.insert(*fk);
+                            }
+                        }
+                        if exceeded {
+                            complete = false;
+                            cacheable = false;
+                            break;
+                        }
+                        fonts.extend(cached.fonts.iter().copied());
+                        images.extend(cached.images.iter().copied());
+                        forms.extend(cached.forms.iter().copied());
+                        rel_form_depth = rel_form_depth.max(1 + cached.rel_form_depth);
+                        continue;
+                    }
                     let Some(sub_res) = xd.get("/Resources").filter(|v| !v.is_null()) else {
                         continue;
                     };
-                    self.in_progress_forms.insert(form_key.clone());
+                    self.in_progress_forms.insert(form_key);
                     let sub_res_ref = sub_res.as_str().filter(|s| is_indirect_ref(s));
                     let sub = self.walk_resources(
                         objs,
@@ -1567,75 +2000,90 @@ impl ResourceCounter {
                     cacheable &= sub.cacheable;
                     if !sub.complete {
                         complete = false;
-                        if let Some(r) = form_ref
-                            && sub.cacheable
-                            && self.remaining_budget > 0
-                        {
-                            self.form_cache.insert(
-                                r.to_string(),
-                                CachedSubtree {
-                                    fonts: Default::default(),
-                                    images: Default::default(),
-                                    complete: false,
-                                },
-                            );
-                        }
+                        cacheable = false;
                         break;
                     }
+                    let merge_cost = sub.fonts.len() + sub.images.len() + sub.forms.len();
+                    if merge_cost > 0 && !self.charge(merge_cost, control)? {
+                        complete = false;
+                        cacheable = false;
+                        break;
+                    }
+                    rel_form_depth = rel_form_depth.max(1 + sub.rel_form_depth);
                     if let Some(r) = form_ref
                         && sub.cacheable
+                        && !self.form_cache.contains_key(r)
                     {
-                        self.form_cache.insert(
-                            r.to_string(),
-                            CachedSubtree {
-                                fonts: sub.fonts.clone(),
-                                images: sub.images.clone(),
-                                complete: true,
-                            },
-                        );
+                        let entry_cost = 1usize
+                            .saturating_add(sub.fonts.len())
+                            .saturating_add(sub.images.len())
+                            .saturating_add(sub.forms.len());
+                        if self.cached_entries.saturating_add(entry_cost) <= self.max_cached_entries
+                        {
+                            self.form_cache.insert(
+                                r,
+                                CachedSubtree {
+                                    fonts: sub.fonts.iter().copied().collect(),
+                                    images: sub.images.iter().copied().collect(),
+                                    forms: sub.forms.iter().copied().collect(),
+                                    rel_form_depth: sub.rel_form_depth,
+                                },
+                            );
+                            self.cached_entries += entry_cost;
+                        }
                     }
                     fonts.extend(sub.fonts);
                     images.extend(sub.images);
+                    forms.extend(sub.forms);
                 }
             }
         }
 
         if let Some(r) = res_ref {
             self.in_progress_res.remove(r);
-            if cacheable && (complete || self.remaining_budget > 0) {
-                self.res_cache.insert(
-                    r.to_string(),
-                    CachedSubtree {
-                        fonts: fonts.clone(),
-                        images: images.clone(),
-                        complete,
-                    },
-                );
+            if complete && cacheable && !self.res_cache.contains_key(r) {
+                let entry_cost = 1usize
+                    .saturating_add(fonts.len())
+                    .saturating_add(images.len())
+                    .saturating_add(forms.len());
+                if self.cached_entries.saturating_add(entry_cost) <= self.max_cached_entries {
+                    self.res_cache.insert(
+                        r,
+                        CachedSubtree {
+                            fonts: fonts.iter().copied().collect(),
+                            images: images.iter().copied().collect(),
+                            forms: forms.iter().copied().collect(),
+                            rel_form_depth,
+                        },
+                    );
+                    self.cached_entries += entry_cost;
+                }
             }
         }
         Ok(SubtreeOutcome {
             fonts,
             images,
+            forms,
+            rel_form_depth,
             complete,
             cacheable,
         })
     }
 }
 
-fn extract_pages(v: &Value, objs: &Value, control: &Control) -> Result<(Vec<Value>, bool)> {
-    let Some(pages) = v["pages"].as_array() else {
-        return Ok((vec![], false));
-    };
+fn extract_pages(
+    pages: &[PageRef<'_>],
+    objs: &Value,
+    control: &Control,
+) -> Result<(Vec<Value>, bool)> {
     let mut counter = ResourceCounter::new(MAX_RESOURCE_WORK);
     let mut out = Vec::with_capacity(pages.len().min(2000));
     let mut omitted = false;
-    for (idx, page) in pages.iter().take(2000).enumerate() {
+    for page in pages.iter().take(2000) {
         control.check()?;
-        let num = page["pageposfrom1"].as_u64().unwrap_or((idx + 1) as u64);
         let mut entry = serde_json::Map::new();
-        entry.insert("pageNumber".into(), json!(num));
-        let dict = page["object"].as_str().and_then(|r| resolve_obj(objs, r));
-        if let Some(dict) = dict {
+        entry.insert("pageNumber".into(), json!(page.page_num));
+        if let Some(dict) = page.dict {
             let annots = dict.get("/Annots");
             let annots =
                 annots.and_then(|a| a.as_str().and_then(|r| resolve_obj(objs, r)).or(Some(a)));
@@ -1653,14 +2101,16 @@ fn extract_pages(v: &Value, objs: &Value, control: &Control) -> Result<(Vec<Valu
                 None => omitted = true,
             }
         }
-        let rot = dict
+        let rot = page
+            .dict
             .and_then(|d| inherited_attr(objs, d, "/Rotate"))
             .and_then(Value::as_i64)
             .map(|r| r.rem_euclid(360))
             .filter(|r| matches!(r, 0 | 90 | 180 | 270))
             .unwrap_or(0);
         entry.insert("rotation".into(), json!(rot));
-        if let Some(arr) = dict
+        if let Some(arr) = page
+            .dict
             .and_then(|d| inherited_attr(objs, d, "/MediaBox"))
             .and_then(Value::as_array)
             .filter(|a| a.len() == 4)
@@ -1678,7 +2128,7 @@ fn extract_pages(v: &Value, objs: &Value, control: &Control) -> Result<(Vec<Valu
                 entry.insert("heightPoints".into(), json!(h));
             }
         }
-        if let Some(label) = page["label"].as_str() {
+        if let Some(label) = page.label {
             entry.insert("label".into(), json!(label));
         }
         out.push(Value::Object(entry));
@@ -1710,13 +2160,6 @@ fn inspect_json_with_evidence(
     warn_code: i32,
     control: &Control,
 ) -> Result<(Value, Vec<Value>, Option<String>)> {
-    let pages = v["pages"]
-        .as_array()
-        .ok_or(Error("PRESERVATION_UNKNOWN", None))?
-        .len();
-    if pages > 2000 {
-        return Err(Error("LIMIT_EXCEEDED", None));
-    }
     let objs = v["qpdf"]
         .as_array()
         .and_then(|a| a.get(1))
@@ -1724,6 +2167,8 @@ fn inspect_json_with_evidence(
     if objs.as_object().is_some_and(|m| m.len() > MAX_JSON_OBJECTS) {
         return Err(Error("LIMIT_EXCEEDED", None));
     }
+    let page_refs = extract_page_refs(v, objs, control)?;
+    let pages = page_refs.len();
     let known = objs.is_object();
     let pdf_version = v["qpdf"]
         .as_array()
@@ -1754,10 +2199,10 @@ fn inspect_json_with_evidence(
     } else {
         "unknown"
     };
-    let outline_info = extract_outlines_from_objects(objs, &v["pages"], control)?;
+    let outline_info = extract_outlines_from_objects(objs, &page_refs, control)?;
     let has_attachments = v["attachments"].as_object().is_some_and(|m| !m.is_empty());
     let metadata = extract_metadata(objs);
-    let (page_infos, resources_omitted) = extract_pages(v, objs, control)?;
+    let (page_infos, resources_omitted) = extract_pages(&page_refs, objs, control)?;
     let mut warnings = warning(warn_code);
     if resources_omitted {
         warnings.push(json!({
@@ -1816,7 +2261,7 @@ impl Backend for Qpdf {
             "inputFile": path,
             "json": "latest",
             "jsonStreamData": "none",
-            "jsonKey": ["qpdf", "pages", "encrypt", "attachments", "acroform", "pagelabels"],
+            "jsonKey": ["qpdf", "encrypt", "attachments", "acroform"],
         });
         if let Some(p) = password {
             job["password"] = p.into();
@@ -2028,8 +2473,40 @@ impl Backend for Qpdf {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_metadata, extract_pages};
+    use super::{
+        Control, PageRef, extract_metadata, extract_outlines_from_objects, extract_page_refs,
+        extract_pages,
+    };
     use serde_json::{Value, json};
+
+    fn extract_pages_from_value(
+        v: &Value,
+        objs: &Value,
+        control: &Control,
+    ) -> super::Result<(Vec<Value>, bool)> {
+        let refs = extract_page_refs(v, objs, control)?;
+        extract_pages(&refs, objs, control)
+    }
+
+    fn extract_outlines_from_value(
+        objs: &Value,
+        pages: &Value,
+        control: &Control,
+    ) -> super::Result<super::OutlineExtraction> {
+        let doc = json!({"pages": pages});
+        let refs = extract_page_refs(&doc, objs, control)?;
+        extract_outlines_from_objects(objs, &refs, control)
+    }
+
+    fn page_ref(obj: &str) -> PageRef<'_> {
+        PageRef {
+            object: Some(obj),
+            dict: None,
+            page_num: 1,
+            label: None,
+            images: None,
+        }
+    }
 
     #[test]
     fn attachment_evidence_is_best_effort_with_bounded_processes() {
@@ -2132,7 +2609,8 @@ mod tests {
             "obj:11 0 R":{"value":{"/Type":"/Font","/Subtype":"/Type1"}},
             "obj:12 0 R":{"stream":{"dict":{"/Subtype":"/Image","/Width":10,"/Height":10}}}
         });
-        let (pages, omitted) = extract_pages(&v, &objs, &super::Control::default()).unwrap();
+        let (pages, omitted) =
+            extract_pages_from_value(&v, &objs, &super::Control::default()).unwrap();
         assert_eq!(pages[0]["annotationCount"], 2);
         assert_eq!(pages[0]["fontCount"], 0);
         assert_eq!(pages[0]["imageCount"], 0);
@@ -2178,7 +2656,7 @@ mod tests {
             })
         );
         assert_eq!(
-            extract_pages(&v, objs, &super::Control::default()).unwrap(),
+            extract_pages_from_value(&v, objs, &super::Control::default()).unwrap(),
             (
                 vec![
                     json!({"pageNumber": 1, "rotation": 270, "widthPoints": 612.0, "heightPoints": 792.0, "label": "i", "annotationCount": 0, "fontCount": 1, "imageCount": 0}),
@@ -2191,7 +2669,7 @@ mod tests {
 
     #[test]
     fn outline_normalization_and_bounds() {
-        use super::{Control, MAX_OUTLINE_DEPTH, MAX_OUTLINE_ITEMS, extract_outlines_from_objects};
+        use super::{Control, MAX_OUTLINE_DEPTH, MAX_OUTLINE_ITEMS};
         let pages =
             json!([{"object": "3 0 R", "pageposfrom1": 1}, {"object": "4 0 R", "pageposfrom1": 2}]);
         let flat = json!({
@@ -2206,7 +2684,7 @@ mod tests {
             "obj:14 0 R": {"value": {"/S": "/GoTo", "/D": ["4 0 R", "/Fit"]}},
             "obj:20 0 R": {"value": {"/NamedTwo": ["4 0 R", "/XYZ", 0, 100, 0]}}
         });
-        let ext = extract_outlines_from_objects(&flat, &pages, &Control::default()).unwrap();
+        let ext = extract_outlines_from_value(&flat, &pages, &Control::default()).unwrap();
         assert!(ext.has_outline && !ext.truncated && ext.bookmarks_evidence.is_some());
         assert_eq!(
             ext.outline,
@@ -2238,8 +2716,7 @@ mod tests {
             many.insert(format!("obj:{oid} 0 R"), json!({"value": Value::Object(d)}));
         }
         let capped =
-            extract_outlines_from_objects(&Value::Object(many), &pages, &Control::default())
-                .unwrap();
+            extract_outlines_from_value(&Value::Object(many), &pages, &Control::default()).unwrap();
         assert!(capped.truncated);
         assert_eq!(capped.outline.len(), MAX_OUTLINE_ITEMS);
         assert!(capped.bookmarks_evidence.is_some());
@@ -2261,8 +2738,7 @@ mod tests {
             deep.insert(format!("obj:{oid} 0 R"), json!({"value": Value::Object(d)}));
         }
         let deep_ext =
-            extract_outlines_from_objects(&Value::Object(deep), &pages, &Control::default())
-                .unwrap();
+            extract_outlines_from_value(&Value::Object(deep), &pages, &Control::default()).unwrap();
         assert!(deep_ext.truncated);
         assert_eq!(deep_ext.outline.len(), MAX_OUTLINE_DEPTH);
         assert!(deep_ext.bookmarks_evidence.is_some());
@@ -2274,18 +2750,180 @@ mod tests {
             "obj:5 0 R": {"value": {"/First": "6 0 R"}},
             "obj:6 0 R": {"value": {"/Title": "u:Loop", "/Dest": ["999 0 R", "/Fit"], "/First": "6 0 R"}}
         });
-        let cyc_ext = extract_outlines_from_objects(&cyclic, &pages, &Control::default()).unwrap();
+        let cyc_ext = extract_outlines_from_value(&cyclic, &pages, &Control::default()).unwrap();
         assert!(cyc_ext.truncated && cyc_ext.bookmarks_evidence.is_none());
         assert_eq!(cyc_ext.outline, vec![json!({"title": "Loop", "level": 1})]);
     }
 
     #[test]
+    fn outline_dest_bounds_memoization_state_chains_and_namespaces() {
+        use super::Control;
+        let pages = json!([{"object": "3 0 R", "pageposfrom1": 1}]);
+
+        // 1. Oversized single destination (> 8 KiB) fails closed without building unbounded buffer.
+        let huge = json!({
+            "trailer": {"value": {"/Root": "1 0 R"}},
+            "obj:1 0 R": {"value": {"/Outlines": "5 0 R"}},
+            "obj:5 0 R": {"value": {"/First": "6 0 R"}},
+            "obj:6 0 R": {"value": {"/Title": "u:Huge", "/Dest": ["3 0 R", "/Fit", "x".repeat(9000)]}}
+        });
+        let huge_ext = extract_outlines_from_value(&huge, &pages, &Control::default()).unwrap();
+        assert_eq!(
+            huge_ext.outline,
+            vec![json!({"title": "Huge", "level": 1, "page": 1})]
+        );
+        assert!(huge_ext.bookmarks_evidence.is_none());
+
+        // 2. 500 bookmarks sharing one 4 KiB indirect destination succeed via memoization,
+        //    whereas 100 bookmarks with distinct 4 KiB destinations exhaust the 256 KiB budget.
+        let mut shared_map = serde_json::Map::new();
+        shared_map.insert("trailer".into(), json!({"value": {"/Root": "1 0 R"}}));
+        shared_map.insert("obj:1 0 R".into(), json!({"value": {"/Outlines": "5 0 R"}}));
+        shared_map.insert("obj:5 0 R".into(), json!({"value": {"/First": "10 0 R"}}));
+        shared_map.insert(
+            "obj:9 0 R".into(),
+            json!({"value": ["3 0 R", "/XYZ", "x".repeat(4096)]}),
+        );
+        for i in 0..500 {
+            let oid = 10 + i;
+            let mut d = serde_json::Map::new();
+            d.insert("/Title".into(), json!(format!("u:S{i}")));
+            d.insert("/Dest".into(), json!("9 0 R"));
+            if i + 1 < 500 {
+                d.insert("/Next".into(), json!(format!("{} 0 R", oid + 1)));
+            }
+            shared_map.insert(format!("obj:{oid} 0 R"), json!({"value": Value::Object(d)}));
+        }
+        let shared_ext =
+            extract_outlines_from_value(&Value::Object(shared_map), &pages, &Control::default())
+                .unwrap();
+        assert!(shared_ext.bookmarks_evidence.is_some());
+
+        let mut distinct_map = serde_json::Map::new();
+        distinct_map.insert("trailer".into(), json!({"value": {"/Root": "1 0 R"}}));
+        distinct_map.insert("obj:1 0 R".into(), json!({"value": {"/Outlines": "5 0 R"}}));
+        distinct_map.insert("obj:5 0 R".into(), json!({"value": {"/First": "10 0 R"}}));
+        for i in 0..100 {
+            let oid = 10 + i;
+            let mut d = serde_json::Map::new();
+            d.insert("/Title".into(), json!(format!("u:D{i}")));
+            d.insert(
+                "/Dest".into(),
+                json!(["3 0 R", "/XYZ", format!("{i:04}{}", "y".repeat(4096))]),
+            );
+            if i + 1 < 100 {
+                d.insert("/Next".into(), json!(format!("{} 0 R", oid + 1)));
+            }
+            distinct_map.insert(format!("obj:{oid} 0 R"), json!({"value": Value::Object(d)}));
+        }
+        let distinct_ext =
+            extract_outlines_from_value(&Value::Object(distinct_map), &pages, &Control::default())
+                .unwrap();
+        assert!(distinct_ext.bookmarks_evidence.is_none());
+
+        // 3. Expanded (/Count 1) vs collapsed (/Count -1) alters bookmark evidence.
+        let mk_open = |count: i64| {
+            json!({
+                "trailer": {"value": {"/Root": "1 0 R"}},
+                "obj:1 0 R": {"value": {"/Outlines": "5 0 R"}},
+                "obj:5 0 R": {"value": {"/First": "6 0 R"}},
+                "obj:6 0 R": {"value": {"/Title": "u:P", "/Count": count, "/First": "7 0 R", "/Dest": ["3 0 R", "/Fit"]}},
+                "obj:7 0 R": {"value": {"/Title": "u:C", "/Dest": ["3 0 R", "/Fit"]}}
+            })
+        };
+        let open_ext =
+            extract_outlines_from_value(&mk_open(1), &pages, &Control::default()).unwrap();
+        let closed_ext =
+            extract_outlines_from_value(&mk_open(-1), &pages, &Control::default()).unwrap();
+        assert_ne!(open_ext.bookmarks_evidence, closed_ext.bookmarks_evidence);
+
+        // 4. /GoTo with /Next and node with both /Dest & /A still show primary page in preview
+        //    but omit preservation evidence (fail-closed).
+        let chained = json!({
+            "trailer": {"value": {"/Root": "1 0 R"}},
+            "obj:1 0 R": {"value": {"/Outlines": "5 0 R"}},
+            "obj:5 0 R": {"value": {"/First": "6 0 R"}},
+            "obj:6 0 R": {"value": {"/Title": "u:Chained", "/A": {"/S": "/GoTo", "/D": ["3 0 R", "/Fit"], "/Next": {"/S": "/URI", "/URI": "https://example.invalid"}}}}
+        });
+        let chained_ext =
+            extract_outlines_from_value(&chained, &pages, &Control::default()).unwrap();
+        assert_eq!(
+            chained_ext.outline,
+            vec![json!({"title": "Chained", "level": 1, "page": 1})]
+        );
+        assert!(chained_ext.bookmarks_evidence.is_none());
+
+        let dual = json!({
+            "trailer": {"value": {"/Root": "1 0 R"}},
+            "obj:1 0 R": {"value": {"/Outlines": "5 0 R"}},
+            "obj:5 0 R": {"value": {"/First": "6 0 R"}},
+            "obj:6 0 R": {"value": {"/Title": "u:Dual", "/Dest": ["3 0 R", "/Fit"], "/A": {"/S": "/URI", "/URI": "https://example.invalid"}}}
+        });
+        let dual_ext = extract_outlines_from_value(&dual, &pages, &Control::default()).unwrap();
+        assert_eq!(
+            dual_ext.outline,
+            vec![json!({"title": "Dual", "level": 1, "page": 1})]
+        );
+        assert!(dual_ext.bookmarks_evidence.is_none());
+
+        // 5. Named destinations keep /Catalog /Dests (names) separate from /Names /Dests (strings).
+        let cross_str = json!({
+            "trailer": {"value": {"/Root": "1 0 R"}},
+            "obj:1 0 R": {"value": {"/Outlines": "5 0 R", "/Dests": {"/Intro": ["3 0 R", "/Fit"]}}},
+            "obj:5 0 R": {"value": {"/First": "6 0 R"}},
+            "obj:6 0 R": {"value": {"/Title": "u:WrongStr", "/Dest": "u:Intro"}}
+        });
+        let cross_str_ext =
+            extract_outlines_from_value(&cross_str, &pages, &Control::default()).unwrap();
+        assert_eq!(
+            cross_str_ext.outline,
+            vec![json!({"title": "WrongStr", "level": 1})]
+        );
+        assert!(cross_str_ext.bookmarks_evidence.is_none());
+
+        let cross_name = json!({
+            "trailer": {"value": {"/Root": "1 0 R"}},
+            "obj:1 0 R": {"value": {"/Outlines": "5 0 R", "/Names": {"/Dests": {"/Names": ["u:Sec1", ["3 0 R", "/Fit"]]}}}},
+            "obj:5 0 R": {"value": {"/First": "6 0 R"}},
+            "obj:6 0 R": {"value": {"/Title": "u:WrongName", "/Dest": "/Sec1"}}
+        });
+        let cross_name_ext =
+            extract_outlines_from_value(&cross_name, &pages, &Control::default()).unwrap();
+        assert_eq!(
+            cross_name_ext.outline,
+            vec![json!({"title": "WrongName", "level": 1})]
+        );
+        assert!(cross_name_ext.bookmarks_evidence.is_none());
+
+        let valid_ns = json!({
+            "trailer": {"value": {"/Root": "1 0 R"}},
+            "obj:1 0 R": {"value": {
+                "/Outlines": "5 0 R",
+                "/Dests": {"/Intro": ["3 0 R", "/Fit"]},
+                "/Names": {"/Dests": {"/Names": ["u:Sec1", ["3 0 R", "/Fit"]]}}
+            }},
+            "obj:5 0 R": {"value": {"/First": "6 0 R"}},
+            "obj:6 0 R": {"value": {"/Title": "u:Name", "/Dest": "/Intro", "/Next": "7 0 R"}},
+            "obj:7 0 R": {"value": {"/Title": "u:Str", "/Dest": "u:Sec1"}}
+        });
+        let valid_ns_ext =
+            extract_outlines_from_value(&valid_ns, &pages, &Control::default()).unwrap();
+        assert_eq!(
+            valid_ns_ext.outline,
+            vec![
+                json!({"title": "Name", "level": 1, "page": 1}),
+                json!({"title": "Str", "level": 1, "page": 1}),
+            ]
+        );
+        assert!(valid_ns_ext.bookmarks_evidence.is_some());
+    }
+
+    #[test]
     fn resource_counts_cache_cycles_budget_and_cancellation() {
-        use super::{Control, ResourceCounter};
+        use super::{Control, MAX_FORM_DEPTH, MAX_FORMS_PER_PAGE, ResourceCounter};
         use std::sync::atomic::Ordering;
 
-        // Shared indirect resources cached across pages; cyclic form handled without panic.
-        let page = json!({"object": "3 0 R"});
+        let p3 = page_ref("3 0 R");
         let objs = json!({
             "obj:3 0 R": {"value": {"/Resources": "10 0 R"}},
             "obj:10 0 R": {"value": {"/Font": {"/F1": "11 0 R"}, "/XObject": {"/Fm": "12 0 R"}}},
@@ -2294,60 +2932,211 @@ mod tests {
             "obj:13 0 R": {"value": {"/Subtype": "/Type1"}},
             "obj:14 0 R": {"stream": {"dict": {"/Subtype": "/Image"}}}
         });
-        let mut rc = ResourceCounter::new(20);
+        let mut rc = ResourceCounter::new(50);
         let control = Control::default();
         assert_eq!(
-            rc.count_page(&page, &objs["obj:3 0 R"]["value"], &objs, &control)
+            rc.count_page(&p3, &objs["obj:3 0 R"]["value"], &objs, &control)
                 .unwrap(),
             Some((2, 1))
         );
-        // Tight budget is nearly untouched when hitting cached subtree? Actually cyclic edge skips cache:
-        // verify non-cyclic shared Form uses cache within tight budget!
-        let shared_objs = json!({
-            "obj:3 0 R": {"value": {"/Resources": "10 0 R"}},
-            "obj:10 0 R": {"value": {"/XObject": {"/Fm": "12 0 R"}}},
-            "obj:12 0 R": {"stream": {"dict": {"/Subtype": "/Form", "/Resources": {"/Font": {"/F1": "11 0 R", "/F2": "13 0 R", "/F3": "14 0 R", "/F4": "15 0 R"}}}}},
-            "obj:11 0 R": {"value": {"/Subtype": "/Type1"}},
-            "obj:13 0 R": {"value": {"/Subtype": "/Type1"}},
-            "obj:14 0 R": {"value": {"/Subtype": "/Type1"}},
-            "obj:15 0 R": {"value": {"/Subtype": "/Type1"}}
+
+        // Two sibling Forms with distinct direct /F1 fonts count as 2 fonts, not 1.
+        let sibling_inline = json!({
+            "obj:3 0 R": {"value": {"/Resources": {"/XObject": {"/FmA": "20 0 R", "/FmB": "21 0 R"}}}},
+            "obj:20 0 R": {"stream": {"dict": {"/Subtype": "/Form", "/Resources": {"/Font": {"/F1": {"/Subtype": "/Type1"}}}}}},
+            "obj:21 0 R": {"stream": {"dict": {"/Subtype": "/Form", "/Resources": {"/Font": {"/F1": {"/Subtype": "/Type1"}}}}}}
         });
-        let mut tight = ResourceCounter::new(12);
-        for _ in 0..5 {
-            assert_eq!(
-                tight
-                    .count_page(
-                        &page,
-                        &shared_objs["obj:3 0 R"]["value"],
-                        &shared_objs,
-                        &control
-                    )
-                    .unwrap(),
-                Some((4, 0))
+        let mut sib_rc = ResourceCounter::new(100);
+        assert_eq!(
+            sib_rc
+                .count_page(
+                    &p3,
+                    &sibling_inline["obj:3 0 R"]["value"],
+                    &sibling_inline,
+                    &control
+                )
+                .unwrap(),
+            Some((2, 0))
+        );
+
+        // Many distinct page resource dicts pointing to one large shared Form (200 fonts)
+        // must still charge work budget on cache hits and cap retained cache entries.
+        let mut big_fonts = serde_json::Map::new();
+        let mut many_pages = serde_json::Map::new();
+        for f in 0..200 {
+            let fid = 1000 + f;
+            big_fonts.insert(format!("/F{f}"), json!(format!("{fid} 0 R")));
+            many_pages.insert(
+                format!("obj:{fid} 0 R"),
+                json!({"value": {"/Subtype": "/Type1"}}),
             );
         }
+        many_pages.insert(
+            "obj:12 0 R".into(),
+            json!({"stream": {"dict": {"/Subtype": "/Form", "/Resources": {"/Font": Value::Object(big_fonts)}}}}),
+        );
+        for p in 0..20 {
+            let pid = 100 + p;
+            many_pages.insert(
+                format!("obj:{pid} 0 R"),
+                json!({"value": {"/Resources": {"/XObject": {"/Fm": "12 0 R"}}}}),
+            );
+        }
+        let many_objs = Value::Object(many_pages);
+        let page_ids: Vec<String> = (100..120).map(|pid| format!("{pid} 0 R")).collect();
+        let mut capped_rc = ResourceCounter::with_limits(1_000, 500);
+        let mut counted = 0usize;
+        let mut skipped = 0usize;
+        for (p, r) in page_ids.iter().enumerate() {
+            let pid = 100 + p;
+            let pr = page_ref(r);
+            match capped_rc
+                .count_page(
+                    &pr,
+                    &many_objs[format!("obj:{pid} 0 R")]["value"],
+                    &many_objs,
+                    &control,
+                )
+                .unwrap()
+            {
+                Some((200, 0)) => counted += 1,
+                None => skipped += 1,
+                other => panic!("unexpected result: {other:?}"),
+            }
+        }
+        assert!((1..5).contains(&counted), "counted={counted}");
+        assert!(skipped >= 15, "skipped={skipped}");
+        assert!(capped_rc.cached_entries <= 500);
+
         // Exhausting budget omits counts cleanly instead of returning 0/0.
         let mut exhausted = ResourceCounter::new(2);
         assert_eq!(
             exhausted
                 .count_page(
-                    &page,
-                    &shared_objs["obj:3 0 R"]["value"],
-                    &shared_objs,
+                    &p3,
+                    &many_objs["obj:100 0 R"]["value"],
+                    &many_objs,
                     &control
                 )
                 .unwrap(),
             None
         );
 
+        // Depth limit order independence: shared 2-level Form F reached at depth 31 (omitted)
+        // on Page A vs depth 0 (counted) on Page B yields identical results in both orders.
+        let mut depth_map = serde_json::Map::new();
+        depth_map.insert(
+            "obj:900 0 R".into(),
+            json!({"stream": {"dict": {"/Subtype": "/Form", "/Resources": {"/XObject": {"/SubF": "901 0 R"}}}}}),
+        );
+        depth_map.insert(
+            "obj:901 0 R".into(),
+            json!({"stream": {"dict": {"/Subtype": "/Form", "/Resources": {"/Font": {"/F1": "902 0 R"}}}}}),
+        );
+        depth_map.insert(
+            "obj:902 0 R".into(),
+            json!({"value": {"/Subtype": "/Type1"}}),
+        );
+        for d in 0..MAX_FORM_DEPTH {
+            let oid = 500 + d;
+            let next_target = if d + 1 == MAX_FORM_DEPTH {
+                "900 0 R".to_string()
+            } else {
+                format!("{} 0 R", oid + 1)
+            };
+            depth_map.insert(
+                format!("obj:{oid} 0 R"),
+                json!({"stream": {"dict": {"/Subtype": "/Form", "/Resources": {"/XObject": {"/Next": next_target}}}}}),
+            );
+        }
+        depth_map.insert(
+            "obj:1 0 R".into(),
+            json!({"value": {"/Resources": {"/XObject": {"/Chain": "500 0 R"}}}}),
+        );
+        depth_map.insert(
+            "obj:2 0 R".into(),
+            json!({"value": {"/Resources": {"/XObject": {"/Direct": "900 0 R"}}}}),
+        );
+        let depth_objs = Value::Object(depth_map);
+        let run_order = |order: [&str; 2]| -> Vec<Option<(usize, usize)>> {
+            let mut rc = ResourceCounter::new(50_000);
+            order
+                .into_iter()
+                .map(|r| {
+                    rc.count_page(
+                        &page_ref(r),
+                        &depth_objs[format!("obj:{r}")]["value"],
+                        &depth_objs,
+                        &control,
+                    )
+                    .unwrap()
+                })
+                .collect()
+        };
+        assert_eq!(run_order(["1 0 R", "2 0 R"]), vec![None, Some((1, 0))]);
+        assert_eq!(run_order(["2 0 R", "1 0 R"]), vec![Some((1, 0)), None]);
+
+        // MAX_FORMS_PER_PAGE order independence: shared Form G with 100 subforms on Page A (with
+        // 200 other forms -> > 256 -> omitted) vs Page B alone (<= 256 -> counted).
+        let mut form_cap_map = serde_json::Map::new();
+        let mut g_xobjs = serde_json::Map::new();
+        for i in 0..100 {
+            let oid = 2000 + i;
+            form_cap_map.insert(
+                format!("obj:{oid} 0 R"),
+                json!({"stream": {"dict": {"/Subtype": "/Form"}}}),
+            );
+            g_xobjs.insert(format!("/G{i}"), json!(format!("{oid} 0 R")));
+        }
+        form_cap_map.insert(
+            "obj:800 0 R".into(),
+            json!({"stream": {"dict": {"/Subtype": "/Form", "/Resources": {"/XObject": Value::Object(g_xobjs)}}}}),
+        );
+        let mut a_xobjs = serde_json::Map::new();
+        for i in 0..MAX_FORMS_PER_PAGE.saturating_sub(56) {
+            let oid = 3000 + i;
+            form_cap_map.insert(
+                format!("obj:{oid} 0 R"),
+                json!({"stream": {"dict": {"/Subtype": "/Form"}}}),
+            );
+            a_xobjs.insert(format!("/A{i}"), json!(format!("{oid} 0 R")));
+        }
+        a_xobjs.insert("/SharedG".into(), json!("800 0 R"));
+        form_cap_map.insert(
+            "obj:1 0 R".into(),
+            json!({"value": {"/Resources": {"/XObject": Value::Object(a_xobjs)}}}),
+        );
+        form_cap_map.insert(
+            "obj:2 0 R".into(),
+            json!({"value": {"/Resources": {"/XObject": {"/SharedG": "800 0 R"}}}}),
+        );
+        let fcap_objs = Value::Object(form_cap_map);
+        let run_fcap = |order: [&str; 2]| -> Vec<Option<(usize, usize)>> {
+            let mut rc = ResourceCounter::new(50_000);
+            order
+                .into_iter()
+                .map(|r| {
+                    rc.count_page(
+                        &page_ref(r),
+                        &fcap_objs[format!("obj:{r}")]["value"],
+                        &fcap_objs,
+                        &control,
+                    )
+                    .unwrap()
+                })
+                .collect()
+        };
+        assert_eq!(run_fcap(["1 0 R", "2 0 R"]), vec![None, Some((0, 0))]);
+        assert_eq!(run_fcap(["2 0 R", "1 0 R"]), vec![Some((0, 0)), None]);
+
         // Cancelled control aborts cleanly with TIMEOUT.
         control.cancelled.store(true, Ordering::Relaxed);
         let mut cancel_rc = ResourceCounter::new(100);
         let err = cancel_rc
             .count_page(
-                &page,
-                &shared_objs["obj:3 0 R"]["value"],
-                &shared_objs,
+                &p3,
+                &many_objs["obj:100 0 R"]["value"],
+                &many_objs,
                 &control,
             )
             .unwrap_err();
@@ -2369,19 +3158,91 @@ mod tests {
     }
 
     #[test]
-    fn circular_parent_does_not_loop() {
+    fn circular_or_deep_parent_omits_resource_counts() {
         let v = json!({
             "pages": [{"object": "1 0 R", "pageposfrom1": 1, "label": null}],
             "qpdf": [{}, {"obj:1 0 R": {"value": {"/Parent": "2 0 R"}}, "obj:2 0 R": {"value": {"/Parent": "1 0 R"}}}]
         });
         assert_eq!(
-            extract_pages(&v, &v["qpdf"][1], &super::Control::default()).unwrap(),
+            extract_pages_from_value(&v, &v["qpdf"][1], &super::Control::default()).unwrap(),
             (
-                vec![
-                    json!({"pageNumber": 1, "rotation": 0, "annotationCount": 0, "fontCount": 0, "imageCount": 0})
-                ],
-                false
+                vec![json!({"pageNumber": 1, "rotation": 0, "annotationCount": 0})],
+                true
             )
+        );
+
+        let mut deep = serde_json::Map::new();
+        for i in 1..=35 {
+            let mut d = serde_json::Map::new();
+            if i < 35 {
+                d.insert("/Parent".into(), json!(format!("{} 0 R", i + 1)));
+            }
+            deep.insert(format!("obj:{i} 0 R"), json!({"value": Value::Object(d)}));
+        }
+        let deep_v = json!({
+            "pages": [{"object": "1 0 R", "pageposfrom1": 1}],
+            "qpdf": [{}, Value::Object(deep)]
+        });
+        assert_eq!(
+            extract_pages_from_value(&deep_v, &deep_v["qpdf"][1], &super::Control::default())
+                .unwrap(),
+            (
+                vec![json!({"pageNumber": 1, "rotation": 0, "annotationCount": 0})],
+                true
+            )
+        );
+    }
+
+    #[test]
+    fn page_tree_walk_order_cycle_and_limit() {
+        let objs = json!({
+            "trailer": {"value": {"/Root": "1 0 R"}},
+            "obj:1 0 R": {"value": {"/Type": "/Catalog", "/Pages": "2 0 R"}},
+            "obj:2 0 R": {"value": {"/Type": "/Pages", "/Kids": ["3 0 R", "4 0 R"]}},
+            "obj:3 0 R": {"value": {"/Type": "/Page", "/MediaBox": [0, 0, 100, 100]}},
+            "obj:4 0 R": {"value": {"/Type": "/Pages", "/Kids": ["5 0 R"]}},
+            "obj:5 0 R": {"value": {"/Type": "/Page", "/MediaBox": [0, 0, 200, 200]}}
+        });
+        let doc = json!({"qpdf": [{"pdfversion": "1.7"}, objs]});
+        let refs = extract_page_refs(&doc, &doc["qpdf"][1], &Control::default()).unwrap();
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].object, Some("3 0 R"));
+        assert_eq!(refs[0].page_num, 1);
+        assert_eq!(refs[1].object, Some("5 0 R"));
+        assert_eq!(refs[1].page_num, 2);
+
+        let cyclic = json!({
+            "qpdf": [{}, {
+                "trailer": {"value": {"/Root": "1 0 R"}},
+                "obj:1 0 R": {"value": {"/Pages": "2 0 R"}},
+                "obj:2 0 R": {"value": {"/Type": "/Pages", "/Kids": ["2 0 R"]}}
+            }]
+        });
+        assert_eq!(
+            extract_page_refs(&cyclic, &cyclic["qpdf"][1], &Control::default())
+                .err()
+                .map(|e| e.0),
+            Some("INVALID_PDF")
+        );
+
+        let mut many_objs = serde_json::Map::new();
+        many_objs.insert("trailer".into(), json!({"value": {"/Root": "1 0 R"}}));
+        many_objs.insert("obj:1 0 R".into(), json!({"value": {"/Pages": "2 0 R"}}));
+        let mut kids = Vec::new();
+        for i in 10..2012 {
+            many_objs.insert(format!("obj:{i} 0 R"), json!({"value": {"/Type": "/Page"}}));
+            kids.push(json!(format!("{i} 0 R")));
+        }
+        many_objs.insert(
+            "obj:2 0 R".into(),
+            json!({"value": {"/Type": "/Pages", "/Kids": kids}}),
+        );
+        let too_many = json!({"qpdf": [{}, Value::Object(many_objs)]});
+        assert_eq!(
+            extract_page_refs(&too_many, &too_many["qpdf"][1], &Control::default())
+                .err()
+                .map(|e| e.0),
+            Some("LIMIT_EXCEEDED")
         );
     }
 
