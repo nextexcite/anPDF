@@ -760,6 +760,9 @@ fn resolve_dict<'a>(objs: &'a Value, v: &'a Value) -> Option<&'a Value> {
     }
 }
 fn is_indirect_ref(s: &str) -> bool {
+    if s.len() > 32 {
+        return false;
+    }
     let Some(rest) = s.strip_suffix(" R") else {
         return false;
     };
@@ -1015,6 +1018,10 @@ struct OutlineExtraction {
 struct NamedDests<'a> {
     name_dests: std::collections::HashMap<&'a str, &'a Value>,
     string_dests: std::collections::HashMap<&'a str, &'a Value>,
+    max_name_key_len: usize,
+    max_string_key_len: usize,
+    lookup_byte_budget: usize,
+    lookup_cache: std::collections::HashMap<usize, Option<&'a Value>>,
     complete: bool,
 }
 
@@ -1170,6 +1177,10 @@ fn collect_named_dests<'a>(
     let mut dests = NamedDests {
         name_dests: std::collections::HashMap::new(),
         string_dests: std::collections::HashMap::new(),
+        max_name_key_len: 0,
+        max_string_key_len: 0,
+        lookup_byte_budget: MAX_NAMED_DEST_KEY_BYTES,
+        lookup_cache: std::collections::HashMap::new(),
         complete: true,
     };
     let mut budget = MAX_NAMED_DEST_WORK;
@@ -1190,6 +1201,7 @@ fn collect_named_dests<'a>(
                 }
                 budget -= 1;
                 key_byte_budget -= k.len();
+                dests.max_name_key_len = dests.max_name_key_len.max(k.len());
                 // /Catalog /Dests maps PDF Name objects (keys starting with '/').
                 dests.name_dests.insert(k.as_str(), v);
             }
@@ -1256,6 +1268,7 @@ fn collect_named_dests<'a>(
                         break;
                     }
                     key_byte_budget -= raw_key.len();
+                    dests.max_string_key_len = dests.max_string_key_len.max(raw_key.len());
                     dests.string_dests.insert(raw_key, &chunk[1]);
                 }
             }
@@ -1298,13 +1311,34 @@ fn resolve_explicit_dest<'a>(
         {
             *named_dests = Some(collect_named_dests(objs, cat, control)?);
         }
-        let Some(nd) = named_dests.as_ref() else {
+        let Some(nd) = named_dests.as_mut() else {
             return Ok(ResolvedDest::Broken);
         };
-        let found = if key.starts_with('/') {
-            nd.name_dests.get(key).copied()
+        let is_name = key.starts_with('/');
+        let max_len = if is_name {
+            nd.max_name_key_len
         } else {
-            nd.string_dests.get(key).copied()
+            nd.max_string_key_len
+        };
+        if key.len() > max_len {
+            return Ok(ResolvedDest::Broken);
+        }
+        let key_ptr = std::ptr::from_ref(cur) as usize;
+        let found = if let Some(cached) = nd.lookup_cache.get(&key_ptr) {
+            *cached
+        } else if key.len() > nd.lookup_byte_budget {
+            nd.complete = false;
+            nd.lookup_cache.insert(key_ptr, None);
+            None
+        } else {
+            nd.lookup_byte_budget -= key.len();
+            let hit = if is_name {
+                nd.name_dests.get(key).copied()
+            } else {
+                nd.string_dests.get(key).copied()
+            };
+            nd.lookup_cache.insert(key_ptr, hit);
+            hit
         };
         let Some(target) = found else {
             return Ok(ResolvedDest::Broken);
@@ -3054,6 +3088,88 @@ mod tests {
             .err()
             .map(|e| e.0);
         assert_eq!(err, Some("TIMEOUT"));
+
+        // 3. Repeated 2 MiB unmatched string dest ending in " R" is rejected in O(1) without scanning/hashing.
+        let mut big_unmatched = serde_json::Map::new();
+        big_unmatched.insert("trailer".into(), json!({"value": {"/Root": "1 0 R"}}));
+        big_unmatched.insert(
+            "obj:1 0 R".into(),
+            json!({"value": {"/Outlines": "5 0 R", "/Names": {"/Dests": {"/Names": ["u:K", ["3 0 R", "/Fit"]]}}}}),
+        );
+        big_unmatched.insert("obj:5 0 R".into(), json!({"value": {"/First": "10 0 R"}}));
+        big_unmatched.insert(
+            "obj:9 0 R".into(),
+            json!({"value": format!("u:{} R", "x".repeat(2 * 1024 * 1024))}),
+        );
+        for i in 0..2000 {
+            let oid = 10 + i;
+            let mut d = serde_json::Map::new();
+            d.insert("/Title".into(), json!("9 0 R"));
+            d.insert("/Dest".into(), json!("9 0 R"));
+            if i + 1 < 2000 {
+                d.insert("/Next".into(), json!(format!("{} 0 R", oid + 1)));
+            }
+            big_unmatched.insert(format!("obj:{oid} 0 R"), json!({"value": Value::Object(d)}));
+        }
+        let unmatched_ext =
+            extract_outlines_from_value(&Value::Object(big_unmatched), &pages, &Control::default())
+                .unwrap();
+        assert!(unmatched_ext.bookmarks_evidence.is_none());
+
+        // 4. Shared matched 200 KiB key succeeds via lookup_cache across 500 items, whereas
+        //    10 distinct 200 KiB strings exhaust lookup_byte_budget and fail closed.
+        let key200k = format!("u:{}", "m".repeat(200 * 1024));
+        let mut shared_lookup = serde_json::Map::new();
+        shared_lookup.insert("trailer".into(), json!({"value": {"/Root": "1 0 R"}}));
+        shared_lookup.insert(
+            "obj:1 0 R".into(),
+            json!({"value": {"/Outlines": "5 0 R", "/Names": {"/Dests": {"/Names": [key200k.clone(), ["3 0 R", "/Fit"]]}}}}),
+        );
+        shared_lookup.insert("obj:5 0 R".into(), json!({"value": {"/First": "10 0 R"}}));
+        shared_lookup.insert("obj:9 0 R".into(), json!({"value": key200k.clone()}));
+        for i in 0..500 {
+            let oid = 10 + i;
+            let mut d = serde_json::Map::new();
+            d.insert("/Title".into(), json!(format!("u:L{i}")));
+            d.insert("/Dest".into(), json!("9 0 R"));
+            if i + 1 < 500 {
+                d.insert("/Next".into(), json!(format!("{} 0 R", oid + 1)));
+            }
+            shared_lookup.insert(format!("obj:{oid} 0 R"), json!({"value": Value::Object(d)}));
+        }
+        let shared_lookup_ext =
+            extract_outlines_from_value(&Value::Object(shared_lookup), &pages, &Control::default())
+                .unwrap();
+        assert!(shared_lookup_ext.bookmarks_evidence.is_some());
+        assert_eq!(shared_lookup_ext.outline[0]["page"], 1);
+
+        let mut distinct_lookup = serde_json::Map::new();
+        distinct_lookup.insert("trailer".into(), json!({"value": {"/Root": "1 0 R"}}));
+        distinct_lookup.insert(
+            "obj:1 0 R".into(),
+            json!({"value": {"/Outlines": "5 0 R", "/Names": {"/Dests": {"/Names": [key200k, ["3 0 R", "/Fit"]]}}}}),
+        );
+        distinct_lookup.insert("obj:5 0 R".into(), json!({"value": {"/First": "10 0 R"}}));
+        for i in 0..10 {
+            let oid = 10 + i;
+            let mut d = serde_json::Map::new();
+            d.insert("/Title".into(), json!(format!("u:U{i}")));
+            d.insert(
+                "/Dest".into(),
+                json!(format!("u:{i:04}{}", "n".repeat(199 * 1024))),
+            );
+            if i + 1 < 10 {
+                d.insert("/Next".into(), json!(format!("{} 0 R", oid + 1)));
+            }
+            distinct_lookup.insert(format!("obj:{oid} 0 R"), json!({"value": Value::Object(d)}));
+        }
+        let distinct_lookup_ext = extract_outlines_from_value(
+            &Value::Object(distinct_lookup),
+            &pages,
+            &Control::default(),
+        )
+        .unwrap();
+        assert!(distinct_lookup_ext.bookmarks_evidence.is_none());
     }
 
     #[test]
