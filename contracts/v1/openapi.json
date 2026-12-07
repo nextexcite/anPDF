@@ -13,7 +13,7 @@
       "post": {
         "operationId": "inspectPdf",
         "summary": "Inspect PDF structure, page count, and document features",
-        "description": "Read-only. Use deepCheck to decode and check streams; the default is a shallow structural check. Neither is a visual, PDF/A, signature-trust, or malware verdict.",
+        "description": "Read-only. Reports page geometry, font/image resource counts, metadata, tagged status, and up to 1000 normalized outline entries. Supply password to inspect an encrypted PDF without writing a decrypted copy. Use deepCheck to decode and check streams; the default is a shallow structural check. Neither is a visual, PDF/A, signature-trust, or malware verdict.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1038,7 +1038,7 @@
             }
           }
         },
-        "description": "Read-only. Returns embedded text and positioned spans, not OCR; scan-only pages can return empty text. Requires a configured text engine. Reduce the page selection if the compact JSON result exceeds 8 MiB."
+        "description": "Read-only. Returns embedded text and positioned spans, not OCR; scan-only pages can return empty text. Supply password to read an encrypted PDF without writing a decrypted copy. Requires a configured text engine. Reduce the page selection if the compact JSON result exceeds 8 MiB."
       }
     },
     "/v1/render-page": {
@@ -1167,7 +1167,7 @@
             }
           }
         },
-        "description": "Write a PNG file, not inline image data, for one 1-based page (144 DPI by default). Applies crop and rotation, with a white background and no annotations. Requires a configured rendering engine. Output is limited to 8192 pixels per side, 16,777,216 total pixels, and 64 MiB."
+        "description": "Write a PNG file, not inline image data, for one 1-based page (144 DPI by default). Applies page crop and rotation on a white background; annotations and form widgets are excluded by default unless includeAnnotations or includeForms is true. Optional crop clips to a rectangle in unrotated PDF default user space (matching extractText span bounds). Supply password to render an encrypted PDF without writing a decrypted PDF copy. Requires a configured rendering engine. Output is limited to 8192 pixels per side, 16,777,216 total pixels, and 64 MiB. includeAnnotations, includeForms, and crop are supported by engine \"pdfium\" and return UNSUPPORTED_OPERATION on preview engine \"pdfoxide\"."
       }
     },
     "/v1/encrypt": {
@@ -1522,6 +1522,11 @@
           "password"
         ]
       },
+      "OpenPassword": {
+        "type": "string",
+        "maxLength": 127,
+        "description": "Optional user or owner password to open an encrypted PDF without writing a decrypted PDF copy. UTF-8, at most 127 bytes — the PDF specification bound, enforced in bytes; NUL bytes are rejected. Supply an empty string for owner-only files that open without a password."
+      },
       "InspectRequest": {
         "type": "object",
         "additionalProperties": false,
@@ -1533,6 +1538,9 @@
             "type": "boolean",
             "default": false,
             "description": "Also run the full stream-decoding structural check (qpdf --check); slower on large documents. Default inspection parses the object structure and reports a STREAM_DECODE_UNCHECKED warning instead."
+          },
+          "password": {
+            "$ref": "#/components/schemas/OpenPassword"
           }
         },
         "required": [
@@ -1951,13 +1959,48 @@
           "subject": {
             "type": "string"
           },
+          "keywords": {
+            "type": "string"
+          },
           "creator": {
             "type": "string"
           },
           "producer": {
             "type": "string"
+          },
+          "creationDate": {
+            "type": "string"
+          },
+          "modDate": {
+            "type": "string"
           }
         }
+      },
+      "OutlineItem": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "Bookmark title decoded from the outline entry."
+          },
+          "level": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32,
+            "description": "1-based nesting depth (1 for top-level entries)."
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2000,
+            "description": "1-based destination page number when the entry resolves to a page in this document; omitted for external, action-only, or unresolved destinations."
+          }
+        },
+        "required": [
+          "title",
+          "level"
+        ]
       },
       "PageInfo": {
         "type": "object",
@@ -1991,6 +2034,16 @@
             "type": "integer",
             "minimum": 0,
             "description": "Number of entries in this page's Annots array."
+          },
+          "fontCount": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of distinct font resources available to this page (including inherited and nested Form XObject resources)."
+          },
+          "imageCount": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of distinct image XObjects available to this page (including inherited and nested Form XObject resources)."
           }
         },
         "required": [
@@ -2027,6 +2080,10 @@
           "encrypted": {
             "type": "boolean"
           },
+          "tagged": {
+            "type": "boolean",
+            "description": "Catalog carries /StructTreeRoot or /MarkInfo with /Marked true."
+          },
           "forms": {
             "type": "string",
             "enum": [
@@ -2059,6 +2116,18 @@
           },
           "hasOutline": {
             "type": "boolean"
+          },
+          "outline": {
+            "type": "array",
+            "maxItems": 1000,
+            "items": {
+              "$ref": "#/components/schemas/OutlineItem"
+            },
+            "description": "Normalized document outline (bookmarks) in pre-order traversal, capped at 1000 entries and 32 nesting levels."
+          },
+          "outlineTruncated": {
+            "type": "boolean",
+            "description": "Present and true when the outline exceeded 1000 entries or 32 nesting levels."
           },
           "hasAttachments": {
             "type": "boolean"
@@ -2468,6 +2537,9 @@
           },
           "engine": {
             "$ref": "#/components/schemas/ContentEngine"
+          },
+          "password": {
+            "$ref": "#/components/schemas/OpenPassword"
           }
         },
         "required": [
@@ -2568,6 +2640,31 @@
           "pages"
         ]
       },
+      "CropBox": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "left": {
+            "type": "number"
+          },
+          "bottom": {
+            "type": "number"
+          },
+          "right": {
+            "type": "number"
+          },
+          "top": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "left",
+          "bottom",
+          "right",
+          "top"
+        ],
+        "description": "Axis-aligned crop rectangle in unrotated PDF default user space (points; x right, y up, matching extractText span bounds). Must satisfy left < right, bottom < top, and intersect the page's visible box."
+      },
       "RenderPageRequest": {
         "type": "object",
         "additionalProperties": false,
@@ -2592,6 +2689,22 @@
           },
           "engine": {
             "$ref": "#/components/schemas/ContentEngine"
+          },
+          "password": {
+            "$ref": "#/components/schemas/OpenPassword"
+          },
+          "includeAnnotations": {
+            "type": "boolean",
+            "default": false,
+            "description": "Render non-form page annotations (markup, notes, highlights, stamps). Default false."
+          },
+          "includeForms": {
+            "type": "boolean",
+            "default": false,
+            "description": "Render interactive form widget appearances and field values. Default false."
+          },
+          "crop": {
+            "$ref": "#/components/schemas/CropBox"
           }
         },
         "required": [

@@ -102,6 +102,22 @@ pub fn invalid_detail(id: &str, value: &Value) -> Option<String> {
             }
         }
     }
+    if let Some(crop) = value.get("crop").and_then(Value::as_object)
+        && let (Some(l), Some(b), Some(r), Some(t)) = (
+            crop.get("left").and_then(Value::as_f64),
+            crop.get("bottom").and_then(Value::as_f64),
+            crop.get("right").and_then(Value::as_f64),
+            crop.get("top").and_then(Value::as_f64),
+        )
+        && (!l.is_finite()
+            || !b.is_finite()
+            || !r.is_finite()
+            || !t.is_finite()
+            || l >= r
+            || b >= t)
+    {
+        return Some("/crop: left must be less than right and bottom must be less than top".into());
+    }
     None
 }
 /// Whether a rejected instance holds a `password`/`ownerPassword` key at
@@ -139,12 +155,29 @@ pub fn discovery_with(registry: &BackendRegistry) -> Value {
         } else {
             "implemented; qpdf 12.x >=12.4.2 required; only 12.4.2 qualified; strict mode requires exact"
         };
-        json!({
+        let mut entry = json!({
             "operationId": id, "description": description(op), "path":path,
             "status":status, "engines":engines, "inputSchema":input(id),
             "outputSchema":resolve(&op["responses"]["200"]["content"]["application/json"]["schema"]),
             "errorSchema":resolve(&document()["components"]["schemas"]["Error"])
-        })
+        });
+        if id == "renderPage" {
+            let mut caps = serde_json::Map::new();
+            for engine in &engines {
+                let cap = match *engine {
+                    "pdfium" => {
+                        json!({"includeAnnotations": true, "includeForms": true, "crop": true})
+                    }
+                    "pdfoxide" => {
+                        json!({"includeAnnotations": false, "includeForms": false, "crop": false})
+                    }
+                    _ => json!({}),
+                };
+                caps.insert((*engine).to_string(), cap);
+            }
+            entry["engineCapabilities"] = Value::Object(caps);
+        }
+        entry
     }).collect();
     json!({"contractVersion":VERSION,"operations":ops,
         "limits":{"inputBytes":104857600,"totalInputBytes":262144000,"outputBytes":262144000,"pages":2000,"files":20,"wallSeconds":600,"concurrency":2},

@@ -32,7 +32,8 @@ two active jobs, 60 seconds/job, bounded JSON requests and subprocess capture.
 qpdf runs without a shell, with cleared environment, private staged absolute
 paths, a new process group, and CPU/file-size/open-file limits (plus in-kernel
 `RLIMIT_AS` on Linux and a 768 MiB `proc_pidinfo` RSS watchdog on macOS),
-alongside bounded 200,000-object / 2,000,000-node iterative JSON inspection.
+alongside bounded 200,000-object / 2,000,000-node iterative JSON inspection
+and a 1,000-entry / 32-level / 4,096-byte-title outline cap.
 Timeout/cancellation kills the process group. Directory/input hashing is bounded;
 portable wall-time interruption of a blocked filesystem I/O call is not promised.
 The temporary-filesystem quota and OS/container PID/memory constraints supplement
@@ -45,8 +46,12 @@ use `--network=none`, read-only rootfs, numeric non-root UID, dropped capabiliti
 no-new-privileges, PID/memory/CPU limits and bounded private tmpfs. OCI execution
 is still unqualified in this environment; see the qualification report.
 
-Encrypted inputs fail explicitly except under `encryptPdf`/`decryptPdf`, which
-apply and remove standard AES-256 (revision 6) passwords. Supplied secrets stay
+Encrypted inputs fail explicitly unless an authorized `password` is supplied to
+`inspectPdf`, `extractText`, `renderPage`, or `decryptPdf`; `encryptPdf` applies
+standard AES-256 (revision 6) protection to unencrypted inputs. Read-only
+content operations unlock encrypted inputs only inside private staging and
+unlink the temporary copy on every exit path without publishing a decrypted PDF.
+Supplied secrets stay
 out of process arguments, environment, logs and errors: CLI prompts disable
 terminal echo, `--password-file`/`--owner-password-file` require `chmod 600`
 files, `--request-json` refuses literal password fields (argv was already

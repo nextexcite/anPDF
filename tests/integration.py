@@ -1,5 +1,5 @@
 """Real qpdf cross-surface qualification. Requires built anpdf, qpdf 12.4.2, Poppler."""
-import argparse,hashlib,importlib.util,io,json,os,pathlib,pty,shutil,socket,struct,subprocess,sys,tempfile,time,urllib.request,urllib.error,zlib
+import argparse,fcntl,hashlib,importlib.util,io,json,os,pathlib,pty,select,shutil,signal,socket,struct,subprocess,sys,tempfile,termios,time,urllib.request,urllib.error,zlib
 from PIL import Image
 from pypdf import PdfReader, PdfWriter
 from pypdf.annotations import Text, Link
@@ -110,12 +110,91 @@ def race_cli(root,bin,qpdf,request,mutate,expected):
     assert digest(root/request['input']['path'])!=before or expected!='INPUT_CHANGED'
     return error
 
-def build_pdf(objs):
+def build_pdf(objs, trailer_extra=b''):
     res=bytearray(b'%PDF-1.7\n');offs=[0]
     for i,o in enumerate(objs,1):offs.append(len(res));res.extend(f'{i} 0 obj\n'.encode()+o+b'\nendobj\n')
     xref=len(res);res.extend(f'xref\n0 {len(objs)+1}\n0000000000 65535 f \n'.encode())
     for o in offs[1:]:res.extend(f'{o:010d} 00000 n \n'.encode())
-    res.extend(f'trailer\n<< /Size {len(objs)+1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n'.encode());return bytes(res)
+    res.extend(b'trailer\n<< /Size '+str(len(objs)+1).encode()+b' /Root 1 0 R'+trailer_extra+b' >>\nstartxref\n'+str(xref).encode()+b'\n%%EOF\n');return bytes(res)
+
+def scan_only_fixture():
+    raw=zlib.compress(bytes([120,140,160]*256))
+    paint=b'q 300 0 0 200 0 0 cm /Im1 Do Q'
+    return build_pdf([
+        b'<< /Type /Catalog /Pages 2 0 R >>',
+        b'<< /Type /Pages /Count 1 /Kids [3 0 R] >>',
+        b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /XObject << /Im1 4 0 R >> >> /Contents 5 0 R >>',
+        b'<< /Type /XObject /Subtype /Image /Width 16 /Height 16 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length '+str(len(raw)).encode()+b' >>\nstream\n'+raw+b'\nendstream',
+        b'<< /Length '+str(len(paint)).encode()+b' >>\nstream\n'+paint+b'\nendstream',
+    ])
+
+def outline_rich_fixture():
+    s1=b'BT /F1 18 Tf 40 120 Td (LOCKED-PAGE-ONE) Tj ET'
+    s2=b'BT /F1 18 Tf 40 120 Td (OUTLINE-PAGE-TWO) Tj ET'
+    s3=b'BT /F1 18 Tf 40 120 Td (OUTLINE-PAGE-THREE) Tj ET'
+    font=b'/Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>'
+    return build_pdf([
+        b'<< /Type /Catalog /Pages 2 0 R /Outlines 9 0 R >>',
+        b'<< /Type /Pages /Count 3 /Kids [3 0 R 5 0 R 7 0 R] >>',
+        b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] '+font+b' /Contents 4 0 R >>',
+        b'<< /Length '+str(len(s1)).encode()+b' >>\nstream\n'+s1+b'\nendstream',
+        b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] '+font+b' /Contents 6 0 R >>',
+        b'<< /Length '+str(len(s2)).encode()+b' >>\nstream\n'+s2+b'\nendstream',
+        b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] '+font+b' /Contents 8 0 R >>',
+        b'<< /Length '+str(len(s3)).encode()+b' >>\nstream\n'+s3+b'\nendstream',
+        b'<< /Type /Outlines /First 10 0 R /Last 13 0 R /Count 4 >>',
+        b'<< /Title (Chapter 1) /Parent 9 0 R /Next 12 0 R /First 11 0 R /Last 11 0 R /Count 1 /Dest [3 0 R /Fit] >>',
+        b'<< /Title (Section 1.1) /Parent 10 0 R /Dest [5 0 R /Fit] >>',
+        b'<< /Title (Chapter 2) /Parent 9 0 R /Prev 10 0 R /Next 13 0 R /Dest [7 0 R /Fit] >>',
+        b'<< /Title (External Annex) /Parent 9 0 R /Prev 12 0 R /A << /S /URI /URI (https://example.invalid/annex) >> >>',
+        b'<< /Title (Outline Contract) /Author (Synthetic Author) /Subject (AX Transparency) /Keywords (ax, outline, metadata) /Creator (Synthetic Creator) /Producer (Synthetic Producer) /CreationDate (D:20260102030405Z) /ModDate (D:20260103040506Z) >>',
+    ], trailer_extra=b' /Info 14 0 R')
+
+def outline_huge_fixture(count=1005):
+    objs=[
+        b'<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R >>',
+        b'<< /Type /Pages /Count 1 /Kids [3 0 R] >>',
+        b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << >> /Contents 4 0 R >>',
+        b'<< /Length 0 >>\nstream\n\nendstream',
+        f'<< /Type /Outlines /First 6 0 R /Last {5+count} 0 R /Count {count} >>'.encode(),
+    ]
+    for k in range(1,count+1):
+        oid=5+k
+        prev_part=f' /Prev {oid-1} 0 R' if k>1 else ''
+        next_part=f' /Next {oid+1} 0 R' if k<count else ''
+        objs.append(f'<< /Title (Item {k}) /Parent 5 0 R{prev_part}{next_part} /Dest [3 0 R /Fit] >>'.encode())
+    return build_pdf(objs)
+
+def outline_deep_fixture(depth=140):
+    objs=[
+        b'<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R >>',
+        b'<< /Type /Pages /Count 1 /Kids [3 0 R] >>',
+        b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << >> /Contents 4 0 R >>',
+        b'<< /Length 0 >>\nstream\n\nendstream',
+        b'<< /Type /Outlines /First 6 0 R /Last 6 0 R /Count 140 >>',
+    ]
+    for d in range(depth):
+        oid=6+d
+        parent=5 if d==0 else oid-1
+        child=f' /First {oid+1} 0 R /Last {oid+1} 0 R /Count 1' if d+1<depth else ''
+        objs.append(f'<< /Title (Depth {d+1}) /Parent {parent} 0 R{child} /Dest [3 0 R /Fit] >>'.encode())
+    return build_pdf(objs)
+
+def annot_vs_form_fixture():
+    body=b'BT /F1 14 Tf 20 160 Td (CONTRACT-BODY) Tj ET'
+    red_ap=b'1 0 0 rg 0 0 80 80 re f\n'
+    blue_ap=b'0 0 1 rg 0 0 80 80 re f\n'
+    return build_pdf([
+        b'<< /Type /Catalog /Pages 2 0 R /AcroForm 9 0 R >>',
+        b'<< /Type /Pages /Count 1 /Kids [3 0 R] >>',
+        b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> /Contents 4 0 R /Annots [5 0 R 7 0 R] >>',
+        b'<< /Length '+str(len(body)).encode()+b' >>\nstream\n'+body+b'\nendstream',
+        b'<< /Type /Annot /Subtype /Square /Rect [20 30 100 110] /F 4 /AP << /N 6 0 R >> >>',
+        b'<< /Type /XObject /Subtype /Form /BBox [0 0 80 80] /Resources << >> /Length '+str(len(red_ap)).encode()+b' >>\nstream\n'+red_ap+b'\nendstream',
+        b'<< /Type /Annot /Subtype /Widget /FT /Tx /T (sig_field) /Rect [180 30 260 110] /F 4 /AP << /N 8 0 R >> >>',
+        b'<< /Type /XObject /Subtype /Form /BBox [0 0 80 80] /Resources << >> /Length '+str(len(blue_ap)).encode()+b' >>\nstream\n'+blue_ap+b'\nendstream',
+        b'<< /Fields [7 0 R] >>',
+    ])
 
 def render_fixture(annotations=False, oversized=False, paint=True, page_entries=b''):
     box=b'/MediaBox [0 0 9000 100]' if oversized else b'/MediaBox [0 0 300 200] /CropBox [20 30 170 110] /Rotate 90'
@@ -213,8 +292,21 @@ def run(routine=False):
         b'<< /Type /Catalog /Pages 2 0 R >>',
         b'<< /Type /Pages /Count 1 /Kids [2 0 R] /Parent 2 0 R >>',
     ])
+    scan_only_pdf=scan_only_fixture()
+    outline_rich_pdf=outline_rich_fixture()
+    outline_huge_pdf=outline_huge_fixture()
+    outline_deep_pdf=outline_deep_fixture()
+    annot_vs_form_pdf=annot_vs_form_fixture()
+    (base/'outline-rich-src.pdf').write_bytes(outline_rich_pdf)
+    subprocess.run([str(QPDF),'--encrypt','read-user-secret','read-owner-secret','256','--',str(base/'outline-rich-src.pdf'),str(base/'locked-read-src.pdf')],check=True,capture_output=True)
     for root in roots.values():
         gen.generate(root)
+        (root/'scan-only.pdf').write_bytes(scan_only_pdf)
+        (root/'outline-rich.pdf').write_bytes(outline_rich_pdf)
+        (root/'outline-huge.pdf').write_bytes(outline_huge_pdf)
+        (root/'outline-deep.pdf').write_bytes(outline_deep_pdf)
+        (root/'annot-vs-form.pdf').write_bytes(annot_vs_form_pdf)
+        shutil.copyfile(base/'locked-read-src.pdf',root/'locked-read.pdf')
         (root/'traced-rotated.pdf').write_bytes(gen.traced_pdf(1,parent_entries='/Rotate 90'))
         (root/'layered-fixture.pdf').write_bytes(layered_fixture)
         (root/'traced-cropped.pdf').write_bytes(gen.traced_pdf(1,parent_entries='/CropBox [0 0 160 270]'))
@@ -288,6 +380,11 @@ def run(routine=False):
             op=next(o for o in discovery['operations'] if o['operationId']==name)
             assert op['engines']==engines
             assert op['status'].startswith('implemented' if engines else 'unavailable')
+            if name=='renderPage':
+                expected_caps={}
+                if pdfium:expected_caps['pdfium']={'includeAnnotations':True,'includeForms':True,'crop':True}
+                if PDFOXIDE:expected_caps['pdfoxide']={'includeAnnotations':False,'includeForms':False,'crop':False}
+                assert op['engineCapabilities']==expected_caps,op
             tool=next(t for t in tools if t['name']==name);assert tool['annotations']['readOnlyHint']==read_only
         cli=json.loads(subprocess.check_output([str(BIN),'operations']));assert cli==discovery
         assert len(discovery['operations'])==11
@@ -419,11 +516,25 @@ def run(routine=False):
           ('encrypt',{'input':{'path':'one.pdf'},'password':'x'*128,'output':{'path':'pw-128.pdf'}},'INVALID_REQUEST'),
           ('encrypt',{'input':{'path':'one.pdf'},'password':'a'*126+'é','output':{'path':'pw-mb.pdf'}},'INVALID_REQUEST'),
           # An intentionally empty user password is an R6 owner-only file:
-          # it opens without a password (the response warns it has no
-          # confidentiality) and decrypts with an explicitly empty one.
+          # decrypt and read-only operations accept an explicitly empty
+          # password, while omitting `password` fails closed.
           ('encrypt',{'input':{'path':'one.pdf'},'password':'','ownerPassword':'synthetic-owner-secret','output':{'path':'owner-only.pdf'}},None),
+          ('inspect',{'input':{'path':'owner-only.pdf'}},'ENCRYPTED_UNSUPPORTED'),
+          ('inspect',{'input':{'path':'owner-only.pdf'},'password':''},None),
           ('decrypt',{'input':{'path':'owner-only.pdf'},'password':'','output':{'path':'owner-only-open.pdf'}},None),
           ('decrypt',{'input':{'path':'owner-only.pdf'},'password':'synthetic-owner-secret','output':{'path':'owner-only-owner.pdf'}},None),
+          # AX inspectPdf transparency & read-only password closure across CLI/HTTP/MCP.
+          ('inspect',{'input':{'path':'tagged.pdf'}},None),
+          ('inspect',{'input':{'path':'scan-only.pdf'}},None),
+          ('inspect',{'input':{'path':'traced.pdf'}},None),
+          ('inspect',{'input':{'path':'mixed-elements.pdf'}},None),
+          ('inspect',{'input':{'path':'outline-rich.pdf'}},None),
+          ('inspect',{'input':{'path':'outline-huge.pdf'}},None),
+          ('inspect',{'input':{'path':'outline-deep.pdf'}},None),
+          ('inspect',{'input':{'path':'locked-read.pdf'}},'ENCRYPTED_UNSUPPORTED'),
+          ('inspect',{'input':{'path':'locked-read.pdf'},'password':'wrong-password'},'INVALID_PASSWORD'),
+          ('inspect',{'input':{'path':'locked-read.pdf'},'password':'read-user-secret'},None),
+          ('inspect',{'input':{'path':'locked-read.pdf'},'password':'read-owner-secret'},None),
           # Line breaks in a password reach qpdf intact through the job
           # JSON (a --password-file would carry only the first line); NUL
           # bytes are rejected outright rather than truncating silently.
@@ -450,6 +561,10 @@ def run(routine=False):
                 ('render-page',{'input':{'path':'annotation.pdf'},'page':1,'dpi':72,'output':{'path':'oxide-annotation.png'}},None),
                 ('render-page',{'input':{'path':'oxide-blank.pdf'},'page':1,'dpi':72,'output':{'path':'blank.png'}},None),
                 ('render-page',{'input':{'path':'crop.pdf'},'page':1,'dpi':72,'output':{'path':'crop.png'}},'OUTPUT_EXISTS'),
+                ('extract-text',{'input':{'path':'locked-read.pdf'},'pages':[1],'password':'read-user-secret'},None),
+                ('render-page',{'input':{'path':'annot-vs-form.pdf'},'page':1,'dpi':72,'includeAnnotations':True,'output':{'path':'oxide-annots.png'}},'UNSUPPORTED_OPERATION'),
+                ('render-page',{'input':{'path':'annot-vs-form.pdf'},'page':1,'dpi':72,'includeForms':True,'output':{'path':'oxide-forms.png'}},'UNSUPPORTED_OPERATION'),
+                ('render-page',{'input':{'path':'annot-vs-form.pdf'},'page':1,'dpi':72,'crop':{'left':0,'bottom':0,'right':100,'top':100},'output':{'path':'oxide-crop.png'}},'UNSUPPORTED_OPERATION'),
             ]
             for _,request,_ in oxide_cases:request.setdefault('engine','pdfoxide')
             corpus.extend(oxide_cases)
@@ -506,6 +621,25 @@ def run(routine=False):
               ('inspect',{'input':{'path':'mixed-target.pdf'}},None),
               # Tagged structure is document-level protection: rasterize bails.
               ('compress',{'input':{'path':'tagged.pdf'},'output':{'path':'tagged-target.pdf'},'maxOutputBytes':200},None),
+              # Read-only password closure on extractText and renderPage.
+              ('extract-text',{'input':{'path':'locked-read.pdf'},'pages':[1]},'ENCRYPTED_UNSUPPORTED'),
+              ('extract-text',{'input':{'path':'locked-read.pdf'},'pages':[1],'password':'wrong'},'INVALID_PASSWORD'),
+              ('extract-text',{'input':{'path':'locked-read.pdf'},'pages':[1],'password':'read-user-secret'},None),
+              ('extract-text',{'input':{'path':'locked-read.pdf'},'pages':[1],'password':'read-owner-secret'},None),
+              ('extract-text',{'input':{'path':'owner-only.pdf'},'pages':[1],'password':''},None),
+              ('render-page',{'input':{'path':'locked-read.pdf'},'page':1,'dpi':72,'output':{'path':'locked-render-denied.png'}},'ENCRYPTED_UNSUPPORTED'),
+              ('render-page',{'input':{'path':'locked-read.pdf'},'page':1,'dpi':72,'password':'wrong','output':{'path':'locked-render-badpw.png'}},'INVALID_PASSWORD'),
+              ('render-page',{'input':{'path':'locked-read.pdf'},'page':1,'dpi':72,'password':'read-user-secret','output':{'path':'locked-render.png'}},None),
+              # renderPage optional controls: includeAnnotations, includeForms, and crop.
+              ('render-page',{'input':{'path':'annot-vs-form.pdf'},'page':1,'dpi':72,'output':{'path':'avf-none.png'}},None),
+              ('render-page',{'input':{'path':'annot-vs-form.pdf'},'page':1,'dpi':72,'includeAnnotations':True,'output':{'path':'avf-annot.png'}},None),
+              ('render-page',{'input':{'path':'annot-vs-form.pdf'},'page':1,'dpi':72,'includeForms':True,'output':{'path':'avf-form.png'}},None),
+              ('render-page',{'input':{'path':'annot-vs-form.pdf'},'page':1,'dpi':72,'includeAnnotations':True,'includeForms':True,'output':{'path':'avf-both.png'}},None),
+              ('render-page',{'input':{'path':'annot-vs-form.pdf'},'page':1,'dpi':72,'includeAnnotations':True,'crop':{'left':20,'bottom':30,'right':100,'top':110},'output':{'path':'avf-crop-red.png'}},None),
+              ('render-page',{'input':{'path':'huge.pdf'},'page':1,'dpi':300,'crop':{'left':0,'bottom':0,'right':144,'top':144},'output':{'path':'huge-cropped.png'}},None),
+              ('render-page',{'input':{'path':'three.pdf'},'page':1,'dpi':72,'crop':{'left':100,'bottom':0,'right':50,'top':100},'output':{'path':'crop-inverted.png'}},'INVALID_REQUEST'),
+              ('render-page',{'input':{'path':'three.pdf'},'page':1,'dpi':72,'crop':{'left':400,'bottom':0,'right':500,'top':100},'output':{'path':'crop-oob.png'}},'INVALID_REQUEST'),
+              ('render-page',{'input':{'path':'three.pdf'},'page':1,'dpi':72,'crop':{'left':100.0,'bottom':100.0,'right':100.0+1e-12,'top':120.0},'output':{'path':'crop-tiny.png'}},'INVALID_REQUEST'),
             ])
             if os.environ.get('ANPDF_TEST_FONT'):
                 corpus.append(('extract-text',{'input':{'path':'provider-cjk.pdf'},'pages':[1]},None))
@@ -520,6 +654,7 @@ def run(routine=False):
         assert not any(w['code']=='STREAM_DECODE_UNCHECKED' for w in deep['warnings'])
         originals={surface:{f.name:digest(f) for f in root.glob('*.pdf')} for surface,root in roots.items()}
         responses={}
+        inspect_responses={}
         # Keep one real run of each costly compression technique. Cheaper
         # compress cases below still compare all three transport envelopes.
         cli_only={'resampled.pdf','traced-target.pdf'} if routine else set()
@@ -530,7 +665,7 @@ def run(routine=False):
                     and not (cmd=='inspect' and req['input']['path'] in {'mixed-target.pdf','traced-target.pdf'})]
         for n,(command,request,error) in enumerate(corpus,10):
             op={'inspect':'inspectPdf','merge':'mergePdf','extract':'extractPdf','split':'splitPdf','remove-pages':'removePages','reorder':'reorderPages','compress':'compressPdf','extract-text':'extractText','render-page':'renderPage','encrypt':'encryptPdf','decrypt':'decryptPdf'}[command]
-            if command in ('encrypt','decrypt'):
+            if command in ('encrypt','decrypt') or 'password' in request or 'ownerPassword' in request:
                 # Secrets never ride argv: the CLI surface takes the request
                 # through a private file instead of --request-json.
                 req_file=roots['cli']/'request-secret.json';req_file.write_text(json.dumps(request));req_file.chmod(0o600)
@@ -555,13 +690,15 @@ def run(routine=False):
                 # Encryption randomizes salts and file IDs, and each surface's
                 # locked.pdf differs — envelopes agree in shape, not bytes.
                 for r in (a,b,c):r['result'].pop('sha256');r['result'].pop('bytes')
+            if not error and command=='inspect' and request['input']['path']=='owner-only.pdf':
+                for r in (a,b,c):r['result'].pop('sha256')
             assert a==b==c,(n,'surface mismatch',a,b,c)
             if error:assert a['error']['code']==error,(n,a)
             else:assert status==200
             if not error and command in ('extract-text','render-page'):
                 assert a['result']['engine']==request.get('engine',preferred)
             if not error and command=='extract-text' and a['result']['engine']=='pdfoxide':
-                expected={'three.pdf':['PAGE-A','PAGE-C'],'mixed.pdf':['ROTATE-B'],'oxide-blank.pdf':['']}[request['input']['path']]
+                expected={'three.pdf':['PAGE-A','PAGE-C'],'mixed.pdf':['ROTATE-B'],'oxide-blank.pdf':[''],'locked-read.pdf':['LOCKED-PAGE-ONE']}[request['input']['path']]
                 pages=a['result']['pages'];assert [p['page'] for p in pages]==request['pages']
                 for page,label in zip(pages,expected):
                     assert page['text'].strip()==label,(label,page)
@@ -581,11 +718,12 @@ def run(routine=False):
                     assert png.stat().st_size==result['bytes'] and digest(png)==result['sha256']
             if error=='BACKEND_UNAVAILABLE':assert status==503 and cli.returncode==8
             if not error and 'output' in request:responses[request['output']['path']]=a
+            if not error and command=='inspect':inspect_responses[(request['input']['path'],'password' in request)]=a
             if not error and command=='extract-text' and a['result']['engine']=='pdfium':
                 pages=a['result']['pages'];assert [p['page'] for p in pages]==request['pages']
                 if request['input']['path']=='blank.pdf':assert pages[0]['text']=='' and pages[0]['spans']==[]
                 else:
-                    expected='中文页面测试' if request['input']['path']=='provider-cjk.pdf' else 'PAGE-A'
+                    expected={'provider-cjk.pdf':'中文页面测试','locked-read.pdf':'LOCKED-PAGE-ONE','owner-only.pdf':'PAGE-ONE'}.get(request['input']['path'],'PAGE-A')
                     assert expected in pages[0]['text'],pages
                     assert expected in ''.join(s['text'] for s in pages[0]['spans']),pages
                     for p in pages:
@@ -595,7 +733,8 @@ def run(routine=False):
                             assert offset<=b['left']<b['right']<=offset+360 and 0<=b['bottom']<b['top']<=(800 if offset else 200)
             if not error and command=='render-page' and a['result']['engine']=='pdfium':
                 name=request['output']['path']
-                expected=(113,211) if name=='geometry.png' else (300,200) if request.get('dpi')==72 else (600,400)
+                custom_dims={'geometry.png':(113,211),'avf-crop-red.png':(80,80),'huge-cropped.png':(600,600)}
+                expected=custom_dims.get(name,(300,200) if request.get('dpi')==72 else (600,400))
                 for root in roots.values():
                     data=(root/name).read_bytes();assert data[:8]==b'\x89PNG\r\n\x1a\n'
                     assert (int.from_bytes(data[16:20],'big'),int.from_bytes(data[20:24],'big'))==expected
@@ -616,10 +755,63 @@ def run(routine=False):
                 assert digest(root/'default-unit.png')==digest(root/'crop.png')
                 assert digest(root/'null-unit.png')==digest(root/'crop.png')
                 assert digest(root/'crop.png')==digest(root/'oxide-annotation.png')!=digest(root/'blank.png')
-        assert all(not (root/name).exists() for root in roots.values() for name in ['missing.png','huge.png'])
+        assert all(not (root/name).exists() for root in roots.values() for name in ['missing.png','huge.png','locked-render-denied.png','locked-render-badpw.png','crop-inverted.png','crop-oob.png','crop-tiny.png','oxide-annots.png','oxide-forms.png','oxide-crop.png'])
+        assert all(not list(root.glob('*unlocked*')) for root in roots.values())
+        # Verify AX inspectPdf fields (tagged, outline, metadata, fontCount/imageCount) identically with or without PDFium.
+        assert inspect_responses[('tagged.pdf',False)]['result']['tagged'] is True
+        assert inspect_responses[('scan-only.pdf',False)]['result']['tagged'] is False
+        assert inspect_responses[('scan-only.pdf',False)]['result']['pages']==[{'pageNumber':1,'rotation':0,'widthPoints':300.0,'heightPoints':200.0,'annotationCount':0,'fontCount':0,'imageCount':1}]
+        assert all(p['fontCount']==0 and p['imageCount']==0 for p in inspect_responses[('traced.pdf',False)]['result']['pages'])
+        me_pages=inspect_responses[('mixed-elements.pdf',False)]['result']['pages']
+        assert (me_pages[0]['fontCount'],me_pages[0]['imageCount'])==(0,0) and (me_pages[1]['fontCount'],me_pages[1]['imageCount'],me_pages[1]['annotationCount'])==(1,1,1),me_pages
+        orich=inspect_responses[('outline-rich.pdf',False)]['result']
+        assert orich['hasOutline'] is True and 'outlineTruncated' not in orich,orich
+        assert orich['outline']==[
+            {'title':'Chapter 1','level':1,'page':1},
+            {'title':'Section 1.1','level':2,'page':2},
+            {'title':'Chapter 2','level':1,'page':3},
+            {'title':'External Annex','level':1},
+        ],orich['outline']
+        assert orich['metadata']=={
+            'title':'Outline Contract',
+            'author':'Synthetic Author',
+            'subject':'AX Transparency',
+            'keywords':'ax, outline, metadata',
+            'creator':'Synthetic Creator',
+            'producer':'Synthetic Producer',
+            'creationDate':'D:20260102030405Z',
+            'modDate':'D:20260103040506Z',
+        },orich['metadata']
+        ohuge=inspect_responses[('outline-huge.pdf',False)]
+        assert ohuge['result']['hasOutline'] is True and ohuge['result']['outlineTruncated'] is True
+        assert len(ohuge['result']['outline'])==1000 and ohuge['result']['outline'][0]=={'title':'Item 1','level':1,'page':1} and ohuge['result']['outline'][-1]=={'title':'Item 1000','level':1,'page':1}
+        assert any(w['code']=='OUTLINE_TRUNCATED' for w in ohuge['warnings']),ohuge['warnings']
+        odeep=inspect_responses[('outline-deep.pdf',False)]
+        assert odeep['result']['hasOutline'] is True and odeep['result']['outlineTruncated'] is True
+        assert len(odeep['result']['outline'])==32 and odeep['result']['outline'][0]=={'title':'Depth 1','level':1,'page':1} and odeep['result']['outline'][-1]=={'title':'Depth 32','level':32,'page':1}
+        assert any(w['code']=='OUTLINE_TRUNCATED' for w in odeep['warnings']),odeep['warnings']
+        lread=inspect_responses[('locked-read.pdf',True)]['result']
+        assert lread['encrypted'] is True and lread['outline']==orich['outline'] and lread['metadata']==orich['metadata'],lread
         if pdfium:
             for root in roots.values():
                 assert (root/'annotation.png').read_bytes()==(root/'blank-render.png').read_bytes()
+                for fname,want_red,want_blue in [
+                    ('avf-none.png',False,False),
+                    ('avf-annot.png',True,False),
+                    ('avf-form.png',False,True),
+                    ('avf-both.png',True,True),
+                ]:
+                    with Image.open(root/fname) as im:
+                        rgba=im.convert('RGBA')
+                        sq=rgba.getpixel((60,130))
+                        wg=rgba.getpixel((220,130))
+                        assert (sq[0]>200 and sq[1]<50)==want_red,(fname,sq)
+                        assert (wg[2]>200 and wg[0]<50)==want_blue,(fname,wg)
+                with Image.open(root/'avf-crop-red.png') as im:
+                    rgba=im.convert('RGBA')
+                    assert rgba.size==(80,80) and rgba.getpixel((40,40))[0]>200 and rgba.getpixel((40,40))[1]<50
+                with Image.open(root/'huge-cropped.png') as im:
+                    assert im.size==(600,600)
                 with Image.open(root/'small.png') as small, Image.open(root/'page.png') as large:
                     # The same page at 144 dpi must move and scale the ink, not
                     # just add blank pixels around its 72 dpi rendering.
@@ -803,8 +995,8 @@ def run(routine=False):
         assert sb['result']['targetMet'] is False and any(w['code']=='SIZE_TARGET_UNMET' for w in sb['warnings']) and (roots['cli']/'deadline-best.pdf').exists(),sb
         # Verify enriched inspectPdf metadata, page geometry, rotation, and action signals.
         mixed_inspect=json.loads(subprocess.check_output([str(BIN),'inspect','--root',str(roots['cli']),'--qpdf',str(QPDF),'--request-json',json.dumps({'input':{'path':'mixed.pdf'}})]))['result']
-        assert mixed_inspect['pdfVersion']=='1.7' and mixed_inspect['actions']=='absent' and mixed_inspect['hasOutline'] is False and mixed_inspect['hasAttachments'] is False and mixed_inspect['metadata']=={}
-        assert mixed_inspect['pages']==[{'pageNumber':1,'rotation':0,'widthPoints':300.0,'heightPoints':200.0,'annotationCount':0},{'pageNumber':2,'rotation':90,'widthPoints':310.0,'heightPoints':200.0,'annotationCount':0}]
+        assert mixed_inspect['pdfVersion']=='1.7' and mixed_inspect['tagged'] is False and mixed_inspect['actions']=='absent' and mixed_inspect['hasOutline'] is False and mixed_inspect['outline']==[] and mixed_inspect['hasAttachments'] is False and mixed_inspect['metadata']=={}
+        assert mixed_inspect['pages']==[{'pageNumber':1,'rotation':0,'widthPoints':300.0,'heightPoints':200.0,'annotationCount':0,'fontCount':1,'imageCount':0},{'pageNumber':2,'rotation':90,'widthPoints':310.0,'heightPoints':200.0,'annotationCount':0,'fontCount':1,'imageCount':0}]
         action_inspect=json.loads(subprocess.check_output([str(BIN),'inspect','--root',str(roots['cli']),'--qpdf',str(QPDF),'--request-json',json.dumps({'input':{'path':'action.pdf'}})]))['result']
         assert action_inspect['actions']=='present'
         # A version-reporting wrapper still delegates every PDF command to real qpdf.
@@ -886,10 +1078,28 @@ def run(routine=False):
         assert r.returncode==0,(r.returncode,r.stderr)
         r=sh(['decrypt','--root',str(roots['cli']),'--qpdf',str(QPDF)],input=json.dumps({'input':{'path':'locked-stdin.pdf'},'password':'synthetic-user-secret','output':{'path':'opened-stdin.pdf'}}))
         assert r.returncode==0,(r.returncode,r.stderr)
-        # Password flags on unrelated commands are rejected; a password file
-        # plus a request-field password conflict too.
-        r=sh(['inspect','--root',str(roots['cli']),'one.pdf','--password-file',str(secret)])
-        assert r.returncode and 'encrypt and decrypt' in r.stderr,r.stderr
+        for secret_cmd,secret_payload in [
+            ('inspect',{'input':{'path':'locked-read.pdf'},'password':sentinel}),
+            ('extract-text',{'input':{'path':'locked-read.pdf'},'pages':[1],'password':sentinel}),
+            ('render-page',{'input':{'path':'locked-read.pdf'},'page':1,'password':sentinel,'output':{'path':'z.png'}}),
+        ]:
+            r=sh([secret_cmd,'--root',str(roots['cli']),'--request-json',json.dumps(secret_payload)])
+            assert r.returncode and 'cannot carry' in r.stderr and sentinel not in r.stderr and sentinel not in r.stdout,(secret_cmd,r.stderr)
+        # Password flags on structural writers are rejected; read-only commands
+        # accept --password-file; combining password file + request field conflicts.
+        r=sh(['merge','--root',str(roots['cli']),'one.pdf','three.pdf','m.pdf','--password-file',str(secret)])
+        assert r.returncode and 'only valid for inspect, extract-text, render-page, encrypt and decrypt' in r.stderr,r.stderr
+        r=sh(['compress','--root',str(roots['cli']),'one.pdf','--prompt-password'])
+        assert r.returncode and 'only valid for inspect, extract-text, render-page, encrypt and decrypt' in r.stderr,r.stderr
+        secret.write_text('read-user-secret\n')
+        r=sh(['inspect','--root',str(roots['cli']),'--qpdf',str(QPDF),'locked-read.pdf','--password-file',str(secret)])
+        assert r.returncode==0 and json.loads(r.stdout)['result']['encrypted'] is True,r.stderr
+        if pdfium:
+            r=sh(['extract-text','--root',str(roots['cli']),'--qpdf',str(QPDF),'locked-read.pdf','1','--password-file',str(secret)])
+            assert r.returncode==0 and 'LOCKED-PAGE-ONE' in json.loads(r.stdout)['result']['pages'][0]['text'],r.stderr
+            r=sh(['render-page','--root',str(roots['cli']),'--qpdf',str(QPDF),'annot-vs-form.pdf','1','-o','sh-avf-crop.png','--dpi','72','--include-annotations','--crop','20,30,100,110'])
+            assert r.returncode==0 and (json.loads(r.stdout)['result']['width'],json.loads(r.stdout)['result']['height'])==(80,80),r.stderr
+        secret.write_text('synthetic-user-secret\n')
         r=sh(['decrypt','--root',str(roots['cli']),'--password-file',str(secret)],input=json.dumps({'input':{'path':'locked-cli.pdf'},'password':'x','output':{'path':'z.pdf'}}))
         assert r.returncode and 'given twice' in r.stderr,r.stderr
         # An empty open password warns it provides no confidentiality.
@@ -910,7 +1120,9 @@ def run(routine=False):
         assert r.returncode==0,(r.returncode,r.stderr)
         # An omitted password on a non-terminal errors instead of blocking
         # — distinct from an intentionally empty one.
-        r=sh(['decrypt','--root',str(roots['cli']),'--qpdf',str(QPDF)],input=json.dumps({'input':{'path':'locked-cli.pdf'},'output':{'path':'np.pdf'}}))
+        r=sh(['decrypt','--root',str(roots['cli']),'--qpdf',str(QPDF)],input=json.dumps({'input':{'path':'locked-cli.pdf'},'output':{'path':'np.pdf'}}),start_new_session=True)
+        assert r.returncode and 'hidden prompt' in r.stderr,r.stderr
+        r=sh(['inspect','--root',str(roots['cli']),'--qpdf',str(QPDF),'--prompt-password','locked-read.pdf'],start_new_session=True)
         assert r.returncode and 'hidden prompt' in r.stderr,r.stderr
         secret.write_text('synthetic-user-secret\n')
         # --pages as a flag builds the same request as the positional spec.
@@ -939,6 +1151,139 @@ def run(routine=False):
             os.kill(pid,9);os.waitpid(pid,0);raise AssertionError('anpdf inspect blocked on terminal stdin')
         if not done:os.waitpid(pid,0)
         assert b'USAGE' in out and b'anpdf inspect' in out,out
+        os.close(fd)
+        # Terminal human summary for scan-only and outline-rich PDFs, plus
+        # echo-disabled --prompt-password on a controlling PTY.
+        def run_pty(argv, feed=None):
+            pid,mfd=pty.fork()
+            if pid==0:os.execv(str(BIN),[str(BIN),*argv]);os._exit(127)
+            buf=b'';fed=False;end=time.time()+10
+            try:
+                while time.time()<end:
+                    if feed and not fed and b'Password:' in buf:
+                        os.write(mfd,feed);fed=True
+                    done,st=os.waitpid(pid,os.WNOHANG)
+                    try:
+                        chunk=os.read(mfd,4096)
+                        if chunk:buf+=chunk;continue
+                    except OSError:
+                        pass
+                    if done:return os.waitstatus_to_exitcode(st),buf
+                    time.sleep(.02)
+                os.kill(pid,9);os.waitpid(pid,0);raise AssertionError(f'PTY timeout for {argv}: {buf!r}')
+            finally:
+                os.close(mfd)
+        code,tty_scan=run_pty(['inspect','--root',str(roots['cli']),'--qpdf',str(QPDF),'scan-only.pdf'])
+        assert code==0 and b'scan hint:' in tty_scan and b'without font resources' in tty_scan,tty_scan
+        code,tty_outline=run_pty(['inspect','--root',str(roots['cli']),'--qpdf',str(QPDF),'outline-rich.pdf'])
+        assert code==0 and b'outline (4)' in tty_outline and b'keywords: ax, outline, metadata' in tty_outline and b'Chapter 1 (p. 1)' in tty_outline and b'    Section 1.1 (p. 2)' in tty_outline,tty_outline
+        code,tty_pw=run_pty(['inspect','--root',str(roots['cli']),'--qpdf',str(QPDF),'--prompt-password','locked-read.pdf'],feed=b'read-user-secret\n')
+        assert code==0 and b'Password:' in tty_pw and b'read-user-secret' not in tty_pw and b'encrypted' in tty_pw and b'Chapter 1 (p. 1)' in tty_pw,tty_pw
+        def check_prompt_signal_restores_echo(sig_name):
+            import re
+            mfd,sfd=pty.openpty()
+            try:
+                def pty_lflag():
+                    try:
+                        return termios.tcgetattr(sfd)[3]
+                    except termios.error:
+                        return termios.tcgetattr(mfd)[3]
+                attrs=termios.tcgetattr(sfd)
+                attrs[3]|=termios.ECHO|termios.ISIG|termios.ICANON
+                termios.tcsetattr(sfd,termios.TCSANOW,attrs)
+                wrapper=(
+                    "import os,signal,subprocess,sys,termios;"
+                    "signal.signal(signal.SIGINT,signal.SIG_IGN);"
+                    "p=subprocess.Popen(sys.argv[1:],preexec_fn=lambda:signal.signal(signal.SIGINT,signal.SIG_DFL));"
+                    "os.write(1,f'CHILD={p.pid}\\n'.encode());"
+                    "rc=p.wait();"
+                    "echo=1 if (termios.tcgetattr(0)[3]&termios.ECHO) else 0;"
+                    "os.write(1,f'\\nRC={rc} ECHO={echo}\\n'.encode());"
+                    "line=sys.stdin.readline();"
+                    "os.write(1,f'NEXT={line!r}\\n'.encode())"
+                )
+                def child_tty():
+                    os.setsid()
+                    fcntl.ioctl(0,termios.TIOCSCTTY,0)
+                proc=subprocess.Popen(
+                    [sys.executable,'-c',wrapper,str(BIN),'inspect','--root',str(roots['cli']),'--qpdf',str(QPDF),'--prompt-password','locked-read.pdf'],
+                    stdin=sfd,stdout=sfd,stderr=sfd,preexec_fn=child_tty,close_fds=True,
+                )
+                buf=b'';deadline=time.time()+10;signaled=False;fed_next=False;child_pid=None
+                while time.time()<deadline:
+                    rlist,_,_=select.select([mfd],[],[],0.05)
+                    if rlist:
+                        try:
+                            chunk=os.read(mfd,4096)
+                        except OSError:
+                            chunk=b''
+                        if chunk:buf+=chunk
+                    if child_pid is None:
+                        m=re.search(rb'CHILD=(\d+)',buf)
+                        if m:child_pid=int(m.group(1))
+                    if not signaled and child_pid is not None and b'Password:' in buf:
+                        assert (pty_lflag()&termios.ECHO)==0,(sig_name,pty_lflag(),buf)
+                        os.write(mfd,b'partial-secret-before-cancel')
+                        time.sleep(0.05)
+                        if sig_name=='SIGINT':
+                            os.write(mfd,b'\x03')
+                        else:
+                            os.kill(child_pid,signal.SIGTERM)
+                        signaled=True
+                    expected_rc=128+(signal.SIGINT if sig_name=='SIGINT' else signal.SIGTERM)
+                    if signaled and not fed_next and f'RC={expected_rc} ECHO=1'.encode() in buf:
+                        os.write(mfd,b'clean-next-line\n')
+                        fed_next=True
+                    if fed_next and proc.poll() is not None:
+                        break
+                assert signaled and fed_next,(sig_name,buf)
+                wrap_rc=proc.wait(timeout=5)
+                while select.select([mfd],[],[],0.05)[0]:
+                    try:
+                        chunk=os.read(mfd,4096)
+                    except OSError:
+                        break
+                    if not chunk:break
+                    buf+=chunk
+                assert wrap_rc==0,(sig_name,wrap_rc,buf)
+                assert b'TIMEOUT' in buf,(sig_name,buf)
+                assert b'partial-secret-before-cancel' not in buf,(sig_name,buf)
+                assert b"NEXT='clean-next-line\\n'" in buf,(sig_name,buf)
+            finally:
+                os.close(mfd);os.close(sfd)
+        check_prompt_signal_restores_echo('SIGINT')
+        check_prompt_signal_restores_echo('SIGTERM')
+        # Broad 2,000-bookmark PDF with a shared 20 KiB destination array:
+        # omitting qpdf's `pages` key avoids multi-10MB per-page outline
+        # duplication while bounding evidence hashing on oversized targets.
+        broad_pdf=roots['cli']/'broad-shared-dest.pdf'
+        big_str='x'*20480
+        objs=[
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R >>\nendobj\n",
+            b"2 0 obj\n<< /Type /Pages /Kids [ 3 0 R ] /Count 1 >>\nendobj\n",
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [ 0 0 200 200 ] >>\nendobj\n",
+            f"4 0 obj\n[ 3 0 R /Fit ({big_str}) ]\nendobj\n".encode(),
+            b"5 0 obj\n<< /Type /Outlines /First 6 0 R /Last 2005 0 R /Count 2000 >>\nendobj\n",
+        ]
+        for i in range(2000):
+            oid=6+i
+            nxt=f" /Next {oid+1} 0 R" if i<1999 else ""
+            prv=f" /Prev {oid-1} 0 R" if i>0 else ""
+            objs.append(f"{oid} 0 obj\n<< /Title (Item {i}) /Parent 5 0 R{prv}{nxt} /Dest 4 0 R >>\nendobj\n".encode())
+        raw=bytearray(b"%PDF-1.7\n");offs=[0]
+        for o in objs:offs.append(len(raw));raw.extend(o)
+        xr=len(raw);raw.extend(f"xref\n0 {len(offs)}\n0000000000 65535 f \n".encode())
+        for off in offs[1:]:raw.extend(f"{off:010d} 00000 n \n".encode())
+        raw.extend(f"trailer\n<< /Size {len(offs)} /Root 1 0 R >>\nstartxref\n{xr}\n%%EOF\n".encode())
+        broad_pdf.write_bytes(bytes(raw))
+        try:
+            r=sh(['inspect','--root',str(roots['cli']),'--qpdf',str(QPDF),'broad-shared-dest.pdf'])
+            assert r.returncode==0,r.stderr
+            br=json.loads(r.stdout)['result']
+            assert len(br['outline'])==1000 and br.get('outlineTruncated') is True,(len(br['outline']),br.get('outlineTruncated'))
+            assert 'bookmarks' not in br['preservationEvidence'],br['preservationEvidence']
+        finally:
+            broad_pdf.unlink(missing_ok=True)
         r=sh(['inspect','--root',str(roots['cli']),'--qpdf',str(QPDF)],input=json.dumps({'input':{'path':'one.pdf'}})+'\n');assert r.returncode==0 and json.loads(r.stdout)['result']['pageCount']==1,r.stderr
         mcp_send(mcp,{'jsonrpc':'2.0','id':100,'method':'tools/call','params':{'name':'fillForms','arguments':{}}});assert mcp_read(mcp)['error']['code']==-32602
 

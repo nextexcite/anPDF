@@ -13,8 +13,8 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicI32, Ordering},
     },
     time::Duration,
 };
@@ -78,19 +78,20 @@ struct Options {
     schema: Option<String>,
     password_file: Option<String>,
     owner_password_file: Option<String>,
+    prompt_password: bool,
 }
 
 const TOP_AFTER_HELP: &str = "\
 SHORTHAND (paths workspace-relative to --root, or absolute/~ adapting it):
-  anpdf inspect <doc.pdf>
+  anpdf inspect <doc.pdf> [--deep-check] [--password-file <f> | --prompt-password]
   anpdf merge <a.pdf> <b.pdf> [...] -o <merged.pdf>
   anpdf extract <doc.pdf> <pages> -o <subset.pdf>
   anpdf split <doc.pdf> <part.pdf=pages> [<part.pdf=pages> ...]
   anpdf remove-pages <doc.pdf> <pages> -o <trimmed.pdf>
   anpdf reorder <doc.pdf> <ordered-pages> -o <ordered.pdf>
   anpdf compress <doc.pdf> [-o <out.pdf>] [--mode lossless|lossy|layered] [--max-bytes N]
-  anpdf extract-text <doc.pdf> <pages> [--engine <id>]
-  anpdf render-page <doc.pdf> <page> -o <page.png> [--dpi 36-300] [--engine <id>]
+  anpdf extract-text <doc.pdf> <pages> [--engine <id>] [--password-file <f>]
+  anpdf render-page <doc.pdf> <page> -o <page.png> [--dpi 36-300] [--crop L,B,R,T]
   anpdf encrypt <doc.pdf> [<out.pdf>]   AES-256 + user password (+ optional owner)
   anpdf decrypt <doc.pdf> [<out.pdf>]   strip password protection (password required)
 
@@ -105,12 +106,11 @@ Shorthand paths may be absolute or start with ~: the workspace
 root adapts to the files' common directory (--root pins it); JSON requests
 stay relative to --root. A full JSON request may instead be passed via
 --request-json, --request-file or piped stdin; a bare operation on a
-terminal prints usage instead of blocking on stdin. encrypt/decrypt never
-take a password inline — argv is already exposed to the OS at launch and
---request-json refuses password fields (without echoing them) — so a
-terminal prompts hidden on /dev/tty, and scripts use a private
---password-file/--owner-password-file, --request-file or piped stdin
-carrying the JSON fields.
+terminal prints usage instead of blocking on stdin. Passwords never go inline
+in argv — --request-json refuses password fields (without echoing them). For
+encrypted PDFs, inspect/extract-text/render-page accept --password-file or
+--prompt-password (or \"password\" via --request-file/stdin); encrypt/decrypt
+prompt automatically on a terminal when --password-file is omitted.
 
 `anpdf help <command>` shows the exact accepted set for that command.
 
@@ -124,8 +124,9 @@ SAFETY OPTIONS:
   --dry-run            Validate request and destination policy without processing the PDF
 
 CREDENTIAL OPTIONS:
-  --password-file <f>  Private (chmod 600) file; first line is the user password —
-                       encrypt/decrypt (a lone newline supplies an empty password)
+  --password-file <f>  Private (chmod 600) file; first line is the password —
+                       inspect/extract-text/render-page/encrypt/decrypt (lone newline = empty)
+  --prompt-password    Hidden /dev/tty password prompt for encrypted PDFs
   --owner-password-file <f> Private file with the optional owner password — encrypt
 
 COMMON OPTIONS:
@@ -286,7 +287,7 @@ doc_args!(InspectArgs {
         required = true,
         help = DOC_HELP)]
     doc: Option<String>,
-}, deep_check: DeepCheck);
+}, deep_check: DeepCheck, open: OpenSecret);
 
 #[derive(clap::Args)]
 struct DeepCheck {
@@ -367,7 +368,31 @@ doc_args!(ExtractTextArgs {
         required_unless_present_any = ["request_json", "request_file", "pages"],
         help = "Page spec: 1-based numbers or ranges like '1,3' or '2-5'")]
     pages_pos: Option<String>,
-}, engine: Engine, pages: Pages);
+}, engine: Engine, pages: Pages, open: OpenSecret);
+
+#[derive(clap::Args)]
+struct RenderControls {
+    #[arg(
+        long,
+        help_heading = OPERATION_HEADING,
+        help = "Include non-form annotations (highlights, notes, stamps, markup)"
+    )]
+    include_annotations: bool,
+    #[arg(
+        long,
+        help_heading = OPERATION_HEADING,
+        help = "Include interactive form widget appearances and field values"
+    )]
+    include_forms: bool,
+    #[arg(
+        long,
+        value_name = "L,B,R,T",
+        allow_hyphen_values = true,
+        help_heading = OPERATION_HEADING,
+        help = "Crop rectangle in PDF points (left,bottom,right,top; x right, y up)"
+    )]
+    crop: Option<String>,
+}
 
 doc_args!(RenderArgs {
     #[arg(value_name = "DOC.pdf", value_hint = clap::ValueHint::FilePath,
@@ -380,7 +405,7 @@ doc_args!(RenderArgs {
     #[arg(value_name = "OUT.png", value_hint = clap::ValueHint::FilePath,
         help = "Output PNG (or -o/--output)")]
     out_pos: Option<String>,
-}, out: Out, engine: Engine, dpi: Dpi, replace: ReplaceOnly);
+}, out: Out, engine: Engine, dpi: Dpi, controls: RenderControls, open: OpenSecret, replace: ReplaceOnly);
 
 #[derive(clap::Args)]
 struct ReplaceOnly {
@@ -456,6 +481,20 @@ struct CompressArgs {
     common: Common,
 }
 
+/// Optional password channels for read-only inspection, text extraction, and
+/// page rendering of encrypted PDFs. Unencrypted inputs need neither flag.
+#[derive(clap::Args)]
+struct OpenSecret {
+    #[arg(long, value_name = "file", allow_hyphen_values = true,
+        value_hint = clap::ValueHint::FilePath,
+        help_heading = CREDENTIAL_HEADING,
+        help = "Open an encrypted PDF using a private password file (chmod 600)")]
+    password_file: Option<String>,
+    #[arg(long, help_heading = CREDENTIAL_HEADING,
+        help = "Prompt on /dev/tty with echo disabled to open an encrypted PDF")]
+    prompt_password: bool,
+}
+
 /// Password channels for encrypt/decrypt: private files only — never
 /// inline argv. With neither flag on a terminal, the dispatcher prompts
 /// hidden on /dev/tty.
@@ -466,6 +505,9 @@ struct UserSecret {
         help_heading = CREDENTIAL_HEADING,
         help = "Read the password from a private file (chmod 600); on a terminal, omit for a hidden prompt")]
     password_file: Option<String>,
+    #[arg(long, help_heading = CREDENTIAL_HEADING,
+        help = "Prompt on /dev/tty with echo disabled")]
+    prompt_password: bool,
 }
 
 #[derive(clap::Args)]
@@ -577,9 +619,9 @@ struct HelpArgs {
 
 #[derive(clap::Subcommand)]
 enum Cmd {
-    #[command(about = "Inspect PDF structure, metadata, and page geometry",
+    #[command(about = "Inspect PDF structure, metadata, outline, and page resources",
         help_template = SUB_HELP_TEMPLATE,
-        after_help = "Alias: validate (operationId: inspectPdf)\nDefault parses structure and metadata; --deep-check (or \"deepCheck\":true) decodes stream payloads.\nRequest: {\"input\":{\"path\":\"doc.pdf\"}}")]
+        after_help = "Alias: validate (operationId: inspectPdf)\nReports page geometry, font/image resource counts, metadata, tagged status, and\nup to 1000 normalized outline entries. Default parses the object graph; add\n--deep-check to decode stream payloads. For encrypted PDFs, supply\n--password-file <file> or --prompt-password (never put a password in argv).\n\nExamples:\n  anpdf inspect report.pdf\n  anpdf inspect report.pdf --deep-check --json\n  anpdf inspect locked.pdf --password-file ./private-password\n\nRequest: {\"input\":{\"path\":\"doc.pdf\"}}")]
     Inspect(InspectArgs),
     #[command(about = "Alias for inspect",
         help_template = SUB_HELP_TEMPLATE,
@@ -634,11 +676,11 @@ JSON schema: anpdf schema compressPdf" })]
     Compress(CompressArgs),
     #[command(about = "Extract embedded text and bounding boxes (no OCR)",
         help_template = SUB_HELP_TEMPLATE,
-        after_help = "Operation: extractText. Requires a configured text engine; scan-only pages can return empty text.\nRequest: {\"input\":{\"path\":\"doc.pdf\"},\"pages\":[1,3]}")]
+        after_help = "Operation: extractText. Requires a configured text engine; scan-only pages can\nreturn empty text. Span bounds use unrotated PDF default user space (x right, y up),\nmatching render-page --crop. For encrypted PDFs, use --password-file or --prompt-password.\n\nExamples:\n  anpdf extract-text report.pdf 1-3\n  anpdf extract-text locked.pdf 1 --password-file ./private-password\n\nRequest: {\"input\":{\"path\":\"doc.pdf\"},\"pages\":[1,3]}")]
     ExtractText(ExtractTextArgs),
-    #[command(about = "Render one page to PNG (optional engine)",
+    #[command(about = "Render one page (or cropped region) to PNG",
         help_template = SUB_HELP_TEMPLATE,
-        after_help = "Operation: renderPage. Writes a PNG with crop and rotation applied, without annotations. Requires a configured rendering engine.\nRequest: {\"input\":{\"path\":\"doc.pdf\"},\"page\":1,\"output\":{\"path\":\"page.png\"}}")]
+        after_help = "Operation: renderPage. Writes a PNG with page crop and rotation applied on a\nwhite background. Annotations and form widgets are excluded by default; enable\nthem with --include-annotations and/or --include-forms. Optional --crop L,B,R,T\nclips to a rectangle in unrotated PDF default user space (matching extract-text\nspan bounds). For encrypted PDFs, use --password-file or --prompt-password.\n\nExamples:\n  anpdf render-page report.pdf 1 -o page1.png\n  anpdf render-page contract.pdf 2 -o clause.png --include-annotations --include-forms --crop 50,400,545,700\n  anpdf render-page locked.pdf 1 -o page1.png --password-file ./private-password\n\nRequest: {\"input\":{\"path\":\"doc.pdf\"},\"page\":1,\"output\":{\"path\":\"page.png\"}}")]
     RenderPage(RenderArgs),
     #[command(about = "Encrypt a PDF with AES-256 (user password, optional owner)",
         help_template = SUB_HELP_TEMPLATE,
@@ -708,6 +750,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--on-target-miss",
     "--engine",
     "--dpi",
+    "--crop",
     "--port",
     "--token-file",
     "--password-file",
@@ -735,12 +778,16 @@ const KNOWN_FLAGS: &[&str] = &[
     "--allow-larger",
     "--engine",
     "--dpi",
+    "--include-annotations",
+    "--include-forms",
+    "--crop",
     "--pages",
     "--deep-check",
     "--port",
     "--token-file",
     "--password-file",
     "--owner-password-file",
+    "--prompt-password",
     "--help",
 ];
 
@@ -905,9 +952,9 @@ fn clap_error(command: &str, e: clap::Error) -> Error {
                         bad(format!(
                             "{arg} applies to encrypt only — see 'anpdf help {command}'"
                         ))
-                    } else if arg == "--password-file" {
+                    } else if matches!(arg, "--password-file" | "--prompt-password") {
                         bad(format!(
-                            "{arg} is only valid for encrypt and decrypt — see 'anpdf help {command}'"
+                            "{arg} is only valid for inspect, extract-text, render-page, encrypt and decrypt — see 'anpdf help {command}'"
                         ))
                     } else {
                         bad(format!(
@@ -1166,6 +1213,9 @@ struct CliArgs {
     allow_larger: bool,
     engine: Option<String>,
     dpi: Option<u64>,
+    include_annotations: bool,
+    include_forms: bool,
+    crop: Option<[f64; 4]>,
     pages: Option<String>,
     deep_check: bool,
 }
@@ -1183,6 +1233,9 @@ impl CliArgs {
             || self.allow_larger
             || self.engine.is_some()
             || self.dpi.is_some()
+            || self.include_annotations
+            || self.include_forms
+            || self.crop.is_some()
             || self.pages.is_some()
             || self.deep_check
     }
@@ -1238,6 +1291,30 @@ fn parse_page_list(spec: &str) -> Result<Vec<u64>> {
     } else {
         Ok(pages)
     }
+}
+
+fn parse_crop(spec: &str) -> Result<[f64; 4]> {
+    let invalid = || {
+        bad(format!(
+            "invalid --crop '{spec}' — expected 'left,bottom,right,top' in PDF points with left < right and bottom < top"
+        ))
+    };
+    let parts: Vec<&str> = spec.split(',').map(str::trim).collect();
+    if parts.len() != 4 {
+        return Err(invalid());
+    }
+    let mut coords = [0.0f64; 4];
+    for (dst, raw) in coords.iter_mut().zip(parts) {
+        let v: f64 = raw.parse().map_err(|_| invalid())?;
+        if !v.is_finite() {
+            return Err(invalid());
+        }
+        *dst = v;
+    }
+    if coords[0] >= coords[2] || coords[1] >= coords[3] {
+        return Err(invalid());
+    }
+    Ok(coords)
 }
 
 fn output_value(path: &str, replace: bool) -> Value {
@@ -1714,6 +1791,20 @@ fn request_from_positionals(command: &str, positionals: &[String], cli: &CliArgs
             if let Some(engine) = &cli.engine {
                 request["engine"] = engine.as_str().into();
             }
+            if cli.include_annotations {
+                request["includeAnnotations"] = true.into();
+            }
+            if cli.include_forms {
+                request["includeForms"] = true.into();
+            }
+            if let Some([left, bottom, right, top]) = cli.crop {
+                request["crop"] = serde_json::json!({
+                    "left": left,
+                    "bottom": bottom,
+                    "right": right,
+                    "top": top,
+                });
+            }
             request
         }
         _ => {
@@ -1729,6 +1820,13 @@ fn request_from_positionals(command: &str, positionals: &[String], cli: &CliArgs
 }
 
 fn parse_action<I: Iterator<Item = String>>(args: I) -> Result<Action> {
+    parse_action_with_tty(args, std::io::stdin().is_terminal())
+}
+
+fn parse_action_with_tty<I: Iterator<Item = String>>(
+    args: I,
+    stdin_is_tty: bool,
+) -> Result<Action> {
     let argv: Vec<String> = args.collect();
     let Some(command) = argv.first().cloned() else {
         return Ok(Action::Help(None));
@@ -1788,6 +1886,7 @@ fn parse_action<I: Iterator<Item = String>>(args: I) -> Result<Action> {
                     schema: None,
                     password_file: None,
                     owner_password_file: None,
+                    prompt_password: false,
                 };
                 let mut positional_seen = false;
                 let mut shaping: Vec<String> = Vec::new();
@@ -1839,6 +1938,7 @@ fn parse_action<I: Iterator<Item = String>>(args: I) -> Result<Action> {
                         "--pdfium-lib" => pdfium_flag = value.map(PathBuf::from),
                         "--password-file" => opt.password_file = value,
                         "--owner-password-file" => opt.owner_password_file = value,
+                        "--prompt-password" => opt.prompt_password = true,
                         "--dry-run" => opt.dry = true,
                         "--json" => opt.json = true,
                         "--qpdf-exact" => opt.qpdf_exact = true,
@@ -1884,7 +1984,7 @@ fn parse_action<I: Iterator<Item = String>>(args: I) -> Result<Action> {
                     std::env::var_os("ANPDF_QPDF"),
                     std::env::var_os("PATH"),
                 )?;
-                return if opt.request.is_none() && std::io::stdin().is_terminal() {
+                return if opt.request.is_none() && stdin_is_tty {
                     Err(bad(format!(
                         "{} needs a document or a JSON request — pipe stdin or use --request-json",
                         command
@@ -1914,6 +2014,7 @@ fn parse_action<I: Iterator<Item = String>>(args: I) -> Result<Action> {
         schema: None,
         password_file: None,
         owner_password_file: None,
+        prompt_password: false,
     };
     let mut cli = CliArgs::default();
     let mut positionals: Vec<String> = Vec::new();
@@ -2049,6 +2150,8 @@ fn parse_action<I: Iterator<Item = String>>(args: I) -> Result<Action> {
             if cli.deep_check {
                 seen.insert("--deep-check");
             }
+            o.password_file = a.open.password_file;
+            o.prompt_password = a.open.prompt_password;
             common!(a.common);
         }
         Cmd::Merge(a) => {
@@ -2101,6 +2204,8 @@ fn parse_action<I: Iterator<Item = String>>(args: I) -> Result<Action> {
             positionals = [a.doc, a.pages_pos].into_iter().flatten().collect();
             engine!(a.engine);
             pages!(a.pages);
+            o.password_file = a.open.password_file;
+            o.prompt_password = a.open.prompt_password;
             common!(a.common);
         }
         Cmd::RenderPage(a) => {
@@ -2112,6 +2217,20 @@ fn parse_action<I: Iterator<Item = String>>(args: I) -> Result<Action> {
             engine!(a.engine);
             replace!(a.replace);
             cli.dpi = parse_u64(a.dpi.dpi, "--dpi expects 36..300")?;
+            cli.include_annotations = a.controls.include_annotations;
+            if cli.include_annotations {
+                seen.insert("--include-annotations");
+            }
+            cli.include_forms = a.controls.include_forms;
+            if cli.include_forms {
+                seen.insert("--include-forms");
+            }
+            if let Some(crop) = a.controls.crop {
+                seen.insert("--crop");
+                cli.crop = Some(parse_crop(&crop)?);
+            }
+            o.password_file = a.open.password_file;
+            o.prompt_password = a.open.prompt_password;
             common!(a.common);
         }
         Cmd::Encrypt(a) => {
@@ -2120,6 +2239,7 @@ fn parse_action<I: Iterator<Item = String>>(args: I) -> Result<Action> {
             replace!(a.replace);
             preserve!(a.preserve);
             o.password_file = a.user.password_file;
+            o.prompt_password = a.user.prompt_password;
             o.owner_password_file = a.owner.owner_password_file;
             common!(a.common);
         }
@@ -2129,6 +2249,7 @@ fn parse_action<I: Iterator<Item = String>>(args: I) -> Result<Action> {
             replace!(a.replace);
             preserve!(a.preserve);
             o.password_file = a.user.password_file;
+            o.prompt_password = a.user.prompt_password;
             common!(a.common);
         }
         Cmd::Compress(a) => {
@@ -2220,7 +2341,7 @@ fn parse_action<I: Iterator<Item = String>>(args: I) -> Result<Action> {
                 | "encrypt"
                 | "decrypt"
         )
-        && std::io::stdin().is_terminal()
+        && stdin_is_tty
     {
         return Err(bad(format!(
             "{} needs a document or a JSON request — pipe stdin or use --request-json",
@@ -2282,11 +2403,107 @@ fn read_secret_file(flag: &str, path: &str) -> Result<String> {
     Ok(text.lines().next().unwrap_or_default().to_string())
 }
 
-/// Hidden prompt on /dev/tty: termios echo off for the entry, restored
-/// before returning. Bounded at 1 KiB.
+#[cfg(unix)]
+struct SyncTermios(std::cell::UnsafeCell<libc::termios>);
+
+#[cfg(unix)]
+unsafe impl Sync for SyncTermios {}
+
+#[cfg(unix)]
+static PROMPT_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(unix)]
+static PROMPT_SAVED: SyncTermios = SyncTermios(std::cell::UnsafeCell::new(unsafe {
+    std::mem::MaybeUninit::zeroed().assume_init()
+}));
+#[cfg(unix)]
+static PROMPT_FD: AtomicI32 = AtomicI32::new(-1);
+#[cfg(unix)]
+static PROMPT_NEWLINE: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
+static PROMPT_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+#[cfg(unix)]
+extern "C" fn prompt_signal_handler(sig: libc::c_int) {
+    PROMPT_SIGNAL.store(sig, Ordering::SeqCst);
+    let fd = PROMPT_FD.swap(-1, Ordering::AcqRel);
+    if fd >= 0 {
+        unsafe {
+            libc::tcflush(fd, libc::TCIFLUSH);
+            libc::tcsetattr(fd, libc::TCSANOW, PROMPT_SAVED.0.get());
+            if PROMPT_NEWLINE.swap(false, Ordering::AcqRel) {
+                let _ = libc::write(fd, b"\n".as_ptr().cast::<libc::c_void>(), 1);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn take_prompt_signal() -> Option<i32> {
+    let sig = PROMPT_SIGNAL.swap(0, Ordering::SeqCst);
+    (sig > 0).then_some(sig)
+}
+
+#[cfg(unix)]
+struct EchoGuard {
+    fd: libc::c_int,
+    saved: libc::termios,
+    saved_fl: Option<libc::c_int>,
+    echo_modified: bool,
+    completed: bool,
+    prev_actions: [(libc::c_int, libc::sigaction, bool); 3],
+    #[cfg(test)]
+    after_first_flush: Option<Box<dyn FnOnce()>>,
+    _lock: MutexGuard<'static, ()>,
+}
+
+#[cfg(unix)]
+impl Drop for EchoGuard {
+    fn drop(&mut self) {
+        PROMPT_FD.swap(-1, Ordering::AcqRel);
+        if self.echo_modified {
+            unsafe {
+                if !self.completed || PROMPT_SIGNAL.load(Ordering::SeqCst) != 0 {
+                    libc::tcflush(self.fd, libc::TCIFLUSH);
+                }
+                libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved);
+                if PROMPT_NEWLINE.swap(false, Ordering::AcqRel) {
+                    let _ = libc::write(self.fd, b"\n".as_ptr().cast::<libc::c_void>(), 1);
+                }
+            }
+        } else {
+            PROMPT_NEWLINE.store(false, Ordering::Release);
+        }
+        #[cfg(test)]
+        if let Some(hook) = self.after_first_flush.take() {
+            hook();
+        }
+        if let Some(fl) = self.saved_fl {
+            unsafe {
+                libc::fcntl(self.fd, libc::F_SETFL, fl);
+            }
+        }
+        for (sig, prev, installed) in &self.prev_actions {
+            if *installed {
+                unsafe {
+                    libc::sigaction(*sig, prev, std::ptr::null_mut());
+                }
+            }
+        }
+        // Re-check after sigaction restoration so a signal arriving after
+        // PROMPT_FD was cleared (before handlers were unwound) still flushes.
+        if self.echo_modified && (!self.completed || PROMPT_SIGNAL.load(Ordering::SeqCst) != 0) {
+            unsafe {
+                libc::tcflush(self.fd, libc::TCIFLUSH);
+            }
+        }
+    }
+}
+
+/// Hidden prompt on `/dev/tty`: termios echo MUST be disabled and verified
+/// before prompting or reading, and restored via RAII + async-signal-safe
+/// signal handling on every exit path (including SIGINT/SIGTERM/SIGHUP).
 #[cfg(unix)]
 fn prompt_secret(prompt: &str) -> Result<String> {
-    use std::os::unix::io::AsRawFd;
     let mut tty = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -2296,49 +2513,151 @@ fn prompt_secret(prompt: &str) -> Result<String> {
                 "{prompt} — no terminal for a hidden prompt; use --password-file, --request-file or piped stdin"
             ))
         })?;
+    prompt_secret_from_file(prompt, &mut tty)
+}
+
+#[cfg(unix)]
+fn prompt_secret_from_file(prompt: &str, tty: &mut std::fs::File) -> Result<String> {
+    use std::os::unix::io::AsRawFd;
     let fd = tty.as_raw_fd();
+    let no_echo = || {
+        bad(format!(
+            "{prompt} — cannot disable terminal echo; use --password-file, --request-file or piped stdin"
+        ))
+    };
     let mut saved: libc::termios = unsafe { std::mem::zeroed() };
-    let masked = unsafe { libc::tcgetattr(fd, &mut saved) } == 0;
-    if masked {
-        let mut silent = saved;
-        silent.c_lflag &= !libc::ECHO;
-        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &silent) };
+    if unsafe { libc::tcgetattr(fd, &mut saved) } != 0 {
+        return Err(no_echo());
     }
-    let read_result = (|| -> Result<String> {
-        tty.write_all(prompt.as_bytes())?;
-        tty.flush()?;
-        let mut line = Vec::new();
-        let mut byte = [0u8; 1];
-        let mut terminated = false;
-        loop {
-            let n = tty.read(&mut byte)?;
-            if n == 0 {
-                break;
-            }
-            if byte[0] == b'\n' {
-                terminated = true;
-                break;
-            }
-            line.push(byte[0]);
-            if line.len() > 1024 {
-                return Err(bad("password entry too long"));
-            }
+    let lock = PROMPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    PROMPT_SIGNAL.store(0, Ordering::SeqCst);
+    PROMPT_NEWLINE.store(false, Ordering::Release);
+    unsafe {
+        *PROMPT_SAVED.0.get() = saved;
+    }
+    let zero_action: libc::sigaction = unsafe { std::mem::zeroed() };
+    let mut guard = EchoGuard {
+        fd,
+        saved,
+        saved_fl: None,
+        echo_modified: false,
+        completed: false,
+        prev_actions: [
+            (libc::SIGINT, zero_action, false),
+            (libc::SIGTERM, zero_action, false),
+            (libc::SIGHUP, zero_action, false),
+        ],
+        #[cfg(test)]
+        after_first_flush: None,
+        _lock: lock,
+    };
+    let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+    sa.sa_sigaction = prompt_signal_handler as *const () as libc::sighandler_t;
+    sa.sa_flags = 0; // Interrupt blocking tty read() instead of restarting on signal.
+    unsafe {
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaddset(&mut sa.sa_mask, libc::SIGINT);
+        libc::sigaddset(&mut sa.sa_mask, libc::SIGTERM);
+        libc::sigaddset(&mut sa.sa_mask, libc::SIGHUP);
+    }
+    for (sig, prev, installed) in &mut guard.prev_actions {
+        if unsafe { libc::sigaction(*sig, &sa, prev) } != 0 {
+            return Err(no_echo());
         }
-        // A bare Enter is an intentionally empty password (an owner-only
-        // file); EOF without a newline is a cancelled entry, which is
-        // different.
-        if !terminated {
+        *installed = true;
+    }
+    if PROMPT_SIGNAL.load(Ordering::SeqCst) != 0 {
+        return Err(bad("password entry cancelled"));
+    }
+    let mut silent = saved;
+    silent.c_lflag &= !libc::ECHO;
+    guard.echo_modified = true;
+    PROMPT_FD.store(fd, Ordering::Release);
+    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &silent) } != 0 {
+        return Err(no_echo());
+    }
+    let mut actual: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(fd, &mut actual) } != 0 || (actual.c_lflag & libc::ECHO) != 0 {
+        return Err(no_echo());
+    }
+    if PROMPT_SIGNAL.load(Ordering::SeqCst) != 0 {
+        return Err(bad("password entry cancelled"));
+    }
+    let fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if fl < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK) } != 0 {
+        return Err(no_echo());
+    }
+    guard.saved_fl = Some(fl);
+    tty.write_all(prompt.as_bytes())?;
+    tty.flush()?;
+    PROMPT_NEWLINE.store(true, Ordering::Release);
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    let mut terminated = false;
+    loop {
+        if PROMPT_SIGNAL.load(Ordering::SeqCst) != 0 {
             return Err(bad("password entry cancelled"));
         }
-        Ok(String::from_utf8_lossy(&line)
-            .trim_end_matches('\r')
-            .to_string())
-    })();
-    if masked {
-        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &saved) };
-        let _ = tty.write_all(b"\n");
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pfd, 1, 50) };
+        if ready == 0 {
+            continue;
+        }
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                if PROMPT_SIGNAL.load(Ordering::SeqCst) != 0 {
+                    return Err(bad("password entry cancelled"));
+                }
+                continue;
+            }
+            return Err(err.into());
+        }
+        if PROMPT_SIGNAL.load(Ordering::SeqCst) != 0 {
+            return Err(bad("password entry cancelled"));
+        }
+        match tty.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    terminated = true;
+                    break;
+                }
+                line.push(byte[0]);
+                if line.len() > 1024 {
+                    return Err(bad("password entry too long"));
+                }
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::Interrupted
+                    || e.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                if PROMPT_SIGNAL.load(Ordering::SeqCst) != 0 {
+                    return Err(bad("password entry cancelled"));
+                }
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
-    read_result
+    // A bare Enter is an intentionally empty password (an owner-only
+    // file); EOF without a newline is a cancelled entry, which is
+    // different.
+    if !terminated || PROMPT_SIGNAL.load(Ordering::SeqCst) != 0 {
+        return Err(bad("password entry cancelled"));
+    }
+    guard.completed = true;
+    drop(guard);
+    if PROMPT_SIGNAL.load(Ordering::SeqCst) != 0 {
+        return Err(bad("password entry cancelled"));
+    }
+    Ok(String::from_utf8_lossy(&line)
+        .trim_end_matches('\r')
+        .to_string())
 }
 
 #[cfg(not(unix))]
@@ -2348,25 +2667,38 @@ fn prompt_secret(prompt: &str) -> Result<String> {
     )))
 }
 
-/// Fill `password` (required) and `ownerPassword` (encrypt only) on
-/// encrypt/decrypt requests: a request field, else a private
-/// --password-file/--owner-password-file, else a hidden /dev/tty prompt.
-/// A blank owner prompt omits the field — the dispatcher generates a
-/// random owner, so no blank-password backdoor exists.
+/// Fill `password` (required on encrypt/decrypt; optional on inspect,
+/// validate, extract-text and render-page) and `ownerPassword` (encrypt only).
+/// A blank owner prompt omits the field — the dispatcher generates a random
+/// owner, so no blank-password backdoor exists.
 fn fill_protect_secrets(
     command: &str,
     dry: bool,
     password_file: Option<&str>,
     owner_password_file: Option<&str>,
+    prompt_password: bool,
     request: &mut Value,
 ) -> Result<()> {
-    if !matches!(command, "encrypt" | "decrypt") {
-        if password_file.is_some() || owner_password_file.is_some() {
+    let required_secret = matches!(command, "encrypt" | "decrypt");
+    let optional_secret = matches!(
+        command,
+        "inspect" | "validate" | "extract-text" | "render-page"
+    );
+    if !required_secret && !optional_secret {
+        if password_file.is_some() || owner_password_file.is_some() || prompt_password {
             return Err(bad(
-                "--password-file/--owner-password-file apply to encrypt and decrypt",
+                "--password-file/--prompt-password apply only to inspect, extract-text, render-page, encrypt and decrypt",
             ));
         }
         return Ok(());
+    }
+    if owner_password_file.is_some() && command != "encrypt" {
+        return Err(bad("--owner-password-file applies to encrypt only"));
+    }
+    if password_file.is_some() && prompt_password {
+        return Err(bad(
+            "password given twice: --password-file and --prompt-password are exclusive",
+        ));
     }
     // A request body that is not a JSON object fails schema validation in
     // the dispatcher; indexing a non-object Value would panic instead.
@@ -2376,29 +2708,40 @@ fn fill_protect_secrets(
     let encrypting = command == "encrypt";
     let mut prompted = false;
     if request.get("password").is_none() {
-        if dry {
-            // Dry runs validate but never reach the backend — a placeholder
-            // satisfies the required field without inventing a real secret.
-            request["password"] = "x".into();
-        } else {
-            request["password"] = match password_file {
-                Some(f) => read_secret_file("--password-file", f)?,
-                None => {
-                    prompted = true;
-                    prompt_secret("Password: ")?
+        if required_secret {
+            if dry {
+                // Dry runs validate but never reach the backend — a placeholder
+                // satisfies the required field without inventing a real secret.
+                request["password"] = "x".into();
+            } else {
+                request["password"] = match password_file {
+                    Some(f) => read_secret_file("--password-file", f)?,
+                    None => {
+                        prompted = true;
+                        prompt_secret("Password: ")?
+                    }
                 }
+                .into();
             }
-            .into();
+        } else if let Some(f) = password_file {
+            request["password"] = if dry {
+                "x".into()
+            } else {
+                read_secret_file("--password-file", f)?.into()
+            };
+        } else if prompt_password {
+            request["password"] = if dry {
+                "x".into()
+            } else {
+                prompt_secret("Password: ")?.into()
+            };
         }
-    } else if password_file.is_some() {
+    } else if password_file.is_some() || prompt_password {
         return Err(bad(
-            "password given twice: request field and --password-file are exclusive",
+            "password given twice: request field and --password-file/--prompt-password are exclusive",
         ));
     }
     if !encrypting {
-        if owner_password_file.is_some() {
-            return Err(bad("--owner-password-file applies to encrypt only"));
-        }
         return Ok(());
     }
     if request.get("ownerPassword").is_some() {
@@ -2552,6 +2895,28 @@ fn tty_escape(s: &str) -> String {
         .collect()
 }
 
+/// Preserve intentional newlines and tabs in terminal text output while
+/// escaping lone `\r` and control/ANSI sequences from untrusted PDF content.
+fn tty_escape_multiline(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' && chars.peek() == Some(&'\n') {
+            out.push('\n');
+            chars.next();
+        } else if c == '\n' || c == '\t' {
+            out.push(c);
+        } else if c.is_control() {
+            for escaped in c.escape_default() {
+                out.push(escaped);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Result paths are workspace-relative; on a terminal print them
 /// anchored to the effective workspace root when it differs from the
 /// invoking directory, so the printed name is where the file is.
@@ -2563,6 +2928,37 @@ fn tty_path<'a>(root: Option<&'a Path>, rel: &'a str) -> String {
     match canon_root {
         Some(r) if Some(&r) != canon_cwd.as_ref() => tty_escape(&r.join(rel).to_string_lossy()),
         _ => tty_escape(rel),
+    }
+}
+
+/// Format ascending 1-based page numbers compactly, e.g. `[1, 2, 3, 5]` -> `"1-3, 5"`.
+fn fmt_page_ranges(pages: &[u64]) -> String {
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < pages.len() {
+        let start = pages[i];
+        let mut end = start;
+        while i + 1 < pages.len() && pages[i + 1] == end + 1 {
+            i += 1;
+            end = pages[i];
+        }
+        if end > start {
+            parts.push(format!("{start}-{end}"));
+        } else {
+            parts.push(start.to_string());
+        }
+        i += 1;
+    }
+    parts.join(", ")
+}
+
+fn tty_snippet(s: &str, max_chars: usize) -> String {
+    let escaped = tty_escape(s);
+    if escaped.chars().count() <= max_chars {
+        escaped
+    } else {
+        let prefix: String = escaped.chars().take(max_chars).collect();
+        format!("{prefix}…")
     }
 }
 
@@ -2579,8 +2975,9 @@ fn human_result(v: &Value, root: Option<&Path>) -> Option<String> {
     let mut lines: Vec<String> = Vec::new();
     match op {
         "inspectPdf" => {
+            let page_count = u64_field(result, "pageCount");
             let mut flags = vec![
-                format!("{} pages", u64_field(result, "pageCount")),
+                format!("{page_count} pages"),
                 fmt_bytes(u64_field(result, "bytes")),
                 format!("PDF {}", str_field(result, "pdfVersion")),
             ];
@@ -2590,6 +2987,13 @@ fn human_result(v: &Value, root: Option<&Path>) -> Option<String> {
                 .unwrap_or(false)
             {
                 flags.push("encrypted".into());
+            }
+            if result
+                .get("tagged")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                flags.push("tagged".into());
             }
             // forms/signatures/actions are "present"|"absent"|"unknown"
             // strings, not booleans.
@@ -2607,12 +3011,27 @@ fn human_result(v: &Value, root: Option<&Path>) -> Option<String> {
             {
                 flags.push("metadata".into());
             }
+            let outline = result
+                .get("outline")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let outline_truncated = result
+                .get("outlineTruncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             if result
                 .get("hasOutline")
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
             {
-                flags.push("outline".into());
+                if outline.is_empty() {
+                    flags.push("outline".into());
+                } else if outline_truncated {
+                    flags.push(format!("outline ({}+)", outline.len()));
+                } else {
+                    flags.push(format!("outline ({})", outline.len()));
+                }
             }
             if result
                 .get("hasAttachments")
@@ -2626,6 +3045,86 @@ fn human_result(v: &Value, root: Option<&Path>) -> Option<String> {
                 str_field(result, "structuralStatus")
             ));
             lines.push(flags.join(" · "));
+
+            if let Some(meta) = result.get("metadata").and_then(Value::as_object) {
+                let mut meta_parts = Vec::new();
+                for (key, label) in [
+                    ("title", "title"),
+                    ("author", "author"),
+                    ("subject", "subject"),
+                    ("keywords", "keywords"),
+                    ("creationDate", "created"),
+                    ("modDate", "modified"),
+                ] {
+                    if let Some(val) = meta
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        meta_parts.push(format!("{label}: {}", tty_snippet(val, 64)));
+                    }
+                }
+                if !meta_parts.is_empty() {
+                    lines.push(meta_parts.join(" · "));
+                }
+            }
+
+            if let Some(pages) = result.get("pages").and_then(Value::as_array) {
+                let scan_pages: Vec<u64> = pages
+                    .iter()
+                    .filter(|p| {
+                        p.get("imageCount")
+                            .and_then(Value::as_u64)
+                            .is_some_and(|img| img > 0)
+                            && p.get("fontCount")
+                                .and_then(Value::as_u64)
+                                .is_some_and(|fnt| fnt == 0)
+                    })
+                    .filter_map(|p| p.get("pageNumber").and_then(Value::as_u64))
+                    .collect();
+                if !scan_pages.is_empty() {
+                    if scan_pages.len() as u64 == page_count {
+                        lines.push(format!(
+                            "scan hint: all {page_count} page(s) contain images without font resources (likely scanned; extract-text reads embedded text only, not OCR)"
+                        ));
+                    } else {
+                        lines.push(format!(
+                            "scan hint: page(s) {} contain images without font resources (likely scanned; no OCR)",
+                            fmt_page_ranges(&scan_pages)
+                        ));
+                    }
+                }
+            }
+
+            if !outline.is_empty() {
+                const MAX_PREVIEW: usize = 8;
+                lines.push("outline:".into());
+                for item in outline.iter().take(MAX_PREVIEW) {
+                    let level = item
+                        .get("level")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1)
+                        .clamp(1, 8) as usize;
+                    let indent = "  ".repeat(level);
+                    let title = item
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| tty_snippet(s, 72))
+                        .unwrap_or_else(|| "(untitled)".into());
+                    match item.get("page").and_then(Value::as_u64) {
+                        Some(p) => lines.push(format!("{indent}{title} (p. {p})")),
+                        None => lines.push(format!("{indent}{title}")),
+                    }
+                }
+                if outline.len() > MAX_PREVIEW || outline_truncated {
+                    let extra = outline.len().saturating_sub(MAX_PREVIEW);
+                    let suffix = if outline_truncated { "+" } else { "" };
+                    lines.push(format!(
+                        "  … {extra}{suffix} more outline entries (use --json for complete list)"
+                    ));
+                }
+            }
         }
         "mergePdf" | "extractPdf" | "removePages" | "reorderPages" | "encryptPdf"
         | "decryptPdf" => {
@@ -2703,7 +3202,7 @@ fn human_result(v: &Value, root: Option<&Path>) -> Option<String> {
             ));
             for p in &pages {
                 lines.push(format!("── page {} ──", u64_field(p, "page")));
-                lines.push(str_field(p, "text").to_string());
+                lines.push(tty_escape_multiline(str_field(p, "text")));
             }
         }
         "renderPage" => {
@@ -2843,6 +3342,7 @@ async fn async_main() {
                 // lift the secret-channel flags first for the fill below.
                 let password_file = o.password_file.take();
                 let owner_password_file = o.owner_password_file.take();
+                let prompt_password = o.prompt_password;
                 let d = Dispatcher::with_registry(
                     &o.root,
                     configured_registry(o.qpdf, o.qpdf_exact, o.pdfium_lib)?,
@@ -2880,13 +3380,21 @@ async fn async_main() {
                             None => read(std::io::stdin())?,
                         })
                         .map_err(|e| bad(format!("request is not valid JSON: {e}")))?;
-                        fill_protect_secrets(
+                        if let Err(err) = fill_protect_secrets(
                             &o.command,
                             o.dry,
                             password_file.as_deref(),
                             owner_password_file.as_deref(),
+                            prompt_password,
                             &mut request,
-                        )?;
+                        ) {
+                            #[cfg(unix)]
+                            if let Some(sig) = take_prompt_signal() {
+                                eprintln!("{}", Error("TIMEOUT", None).envelope(op));
+                                std::process::exit(128 + sig);
+                            }
+                            return Err(err);
+                        }
                         let mut control = Control::default();
                         // Progress goes on stderr only when every stream is a
                         // terminal and --json is off — pipes stay byte-exact.
@@ -2998,12 +3506,16 @@ async fn async_main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        Action, COMMAND_GROUPS, Cli, Shell, derived_compress_output, parse_action, parse_page_list,
-        request_from_positionals, resolve_pdfium, resolve_qpdf, usage,
+        Action, COMMAND_GROUPS, Cli, Shell, derived_compress_output, parse_action_with_tty,
+        parse_page_list, request_from_positionals, resolve_pdfium, resolve_qpdf, usage,
     };
     use clap::CommandFactory;
     use serde_json::Value;
     use std::{ffi::OsString, fs, os::unix::fs::PermissionsExt, path::PathBuf};
+
+    fn parse_action<I: Iterator<Item = String>>(args: I) -> super::Result<Action> {
+        parse_action_with_tty(args, false)
+    }
 
     fn run_request(args: &[&str]) -> Value {
         match parse_action(args.iter().copied().map(String::from)) {
@@ -3090,13 +3602,22 @@ mod tests {
         assert!(output < safety && safety < credential && credential < common && common < server);
 
         let compress = usage(Some("compress"));
-        assert!(compress.contains("--mode lossless --max-bytes 3MB --on-target-miss error"));
-        let modes = compress.find("Modes:").unwrap();
+        let compress_unwrapped = compress.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            compress_unwrapped.contains("--mode lossless --max-bytes 3MB --on-target-miss error")
+        );
+        let intro = compress
+            .find(if cfg!(feature = "lossless-only") {
+                "This build permits lossless compression only."
+            } else {
+                "Modes:"
+            })
+            .unwrap();
         let output = compress.find("OUTPUT OPTIONS:").unwrap();
         let operation = compress.find("OPERATION OPTIONS:").unwrap();
         let safety = compress.find("SAFETY OPTIONS:").unwrap();
         let common = compress.find("COMMON OPTIONS:").unwrap();
-        assert!(modes < output && output < operation && operation < safety && safety < common);
+        assert!(intro < output && output < operation && operation < safety && safety < common);
         let operation_section = &compress[operation..safety];
         assert!(operation_section.contains("--mode <mode>"));
         assert!(operation_section.contains("--max-bytes <N>"));
@@ -3853,8 +4374,451 @@ mod tests {
             ] {
                 assert!(script.contains(cmd), "{name} missing {cmd}");
             }
+            for flag in [
+                "include-annotations",
+                "include-forms",
+                "crop",
+                "password-file",
+                "prompt-password",
+            ] {
+                assert!(script.contains(flag), "{name} missing {flag}");
+            }
         }
         assert!(Shell::parse("pwsh").is_err());
         assert!(Shell::parse("").is_err());
+    }
+
+    #[test]
+    fn render_controls_and_open_secrets_shape_requests_and_help() {
+        assert_eq!(
+            run_request(&[
+                "render-page",
+                "doc.pdf",
+                "1",
+                "-o",
+                "page.png",
+                "--include-annotations",
+                "--include-forms",
+                "--crop",
+                "-10.5,20,100.25,200.5",
+            ]),
+            serde_json::json!({
+                "input": {"path": "doc.pdf"},
+                "page": 1,
+                "output": {"path": "page.png"},
+                "includeAnnotations": true,
+                "includeForms": true,
+                "crop": {"left": -10.5, "bottom": 20.0, "right": 100.25, "top": 200.5}
+            })
+        );
+        for bad_crop in [
+            "1,2,3",
+            "1,2,3,4,5",
+            "100,0,50,100",
+            "0,100,100,100",
+            "NaN,0,10,10",
+            "inf,0,10,10",
+        ] {
+            assert_eq!(
+                parse_err(&[
+                    "render-page",
+                    "doc.pdf",
+                    "1",
+                    "-o",
+                    "p.png",
+                    "--crop",
+                    bad_crop
+                ]),
+                "INVALID_REQUEST",
+                "{bad_crop}"
+            );
+        }
+        assert_eq!(
+            parse_err(&["inspect", "doc.pdf", "--crop", "0,0,10,10"]),
+            "INVALID_REQUEST"
+        );
+        assert_eq!(
+            parse_err(&["render-page", "--crop", "-10,-20,100,200"]),
+            "INVALID_REQUEST"
+        );
+        assert!(
+            parse_detail(&["render-page", "--crop", "-10,-20,100,200"])
+                .contains("apply only to positional shorthand")
+        );
+
+        // Read-only password flags parse on inspect/validate/extract-text/render-page
+        // and reject on structural writers like merge/compress.
+        for args in [
+            &["inspect", "doc.pdf", "--password-file", "pw.txt"][..],
+            &["validate", "doc.pdf", "--prompt-password"][..],
+            &["extract-text", "doc.pdf", "1", "--password-file", "pw.txt"][..],
+            &[
+                "render-page",
+                "doc.pdf",
+                "1",
+                "-o",
+                "p.png",
+                "--prompt-password",
+            ][..],
+        ] {
+            assert!(
+                matches!(
+                    parse_action(args.iter().copied().map(String::from)),
+                    Ok(Action::Run(_))
+                ),
+                "{args:?}"
+            );
+        }
+        for cmd in ["merge", "compress", "extract"] {
+            let d = parse_detail(&[cmd, "a.pdf", "--password-file", "pw.txt"]);
+            assert!(
+                d.contains(
+                    "only valid for inspect, extract-text, render-page, encrypt and decrypt"
+                ),
+                "{cmd}: {d}"
+            );
+            let d = parse_detail(&[cmd, "a.pdf", "--prompt-password"]);
+            assert!(
+                d.contains(
+                    "only valid for inspect, extract-text, render-page, encrypt and decrypt"
+                ),
+                "{cmd}: {d}"
+            );
+        }
+
+        // Inline secrets in --request-json are refused without echoing the secret.
+        for cmd in [
+            "inspect",
+            "extract-text",
+            "render-page",
+            "decrypt",
+            "encrypt",
+        ] {
+            let d = parse_detail(&[
+                cmd,
+                "--request-json",
+                r#"{"input":{"path":"a.pdf"},"password":"canary-secret-value"}"#,
+            ]);
+            assert!(d.contains("--request-json cannot carry"), "{cmd}: {d}");
+            assert!(
+                !d.contains("canary-secret-value"),
+                "leaked secret on {cmd}: {d}"
+            );
+        }
+
+        // fill_protect_secrets leaves unencrypted read-only requests untouched,
+        // injects 0600 --password-file (including lone-newline empty password),
+        // and rejects unsafe permissions or conflicting secret channels.
+        let tmp = tempfile::tempdir().unwrap();
+        let pw_path = tmp.path().join("pw.txt");
+        fs::write(&pw_path, b"open-sesame\n").unwrap();
+        fs::set_permissions(&pw_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let mut req = serde_json::json!({"input": {"path": "a.pdf"}});
+        assert!(
+            super::fill_protect_secrets(
+                "inspect",
+                false,
+                Some(pw_path.to_str().unwrap()),
+                None,
+                false,
+                &mut req,
+            )
+            .unwrap_err()
+            .message()
+            .contains("chmod 600")
+        );
+        fs::set_permissions(&pw_path, fs::Permissions::from_mode(0o600)).unwrap();
+        super::fill_protect_secrets("inspect", false, None, None, false, &mut req).unwrap();
+        assert!(req.get("password").is_none());
+        super::fill_protect_secrets(
+            "inspect",
+            false,
+            Some(pw_path.to_str().unwrap()),
+            None,
+            false,
+            &mut req,
+        )
+        .unwrap();
+        assert_eq!(req["password"], "open-sesame");
+
+        // Lone newline means intentionally empty user password (owner-locked PDF).
+        let empty_pw = tmp.path().join("empty-pw.txt");
+        fs::write(&empty_pw, b"\n").unwrap();
+        fs::set_permissions(&empty_pw, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut req2 = serde_json::json!({"input": {"path": "a.pdf"}});
+        super::fill_protect_secrets(
+            "render-page",
+            false,
+            Some(empty_pw.to_str().unwrap()),
+            None,
+            false,
+            &mut req2,
+        )
+        .unwrap();
+        assert_eq!(req2["password"], "");
+
+        // Mutual exclusion & dry-run placeholder.
+        let mut req3 = serde_json::json!({"input": {"path": "a.pdf"}});
+        assert!(
+            super::fill_protect_secrets(
+                "inspect",
+                false,
+                Some(pw_path.to_str().unwrap()),
+                None,
+                true,
+                &mut req3,
+            )
+            .is_err()
+        );
+        super::fill_protect_secrets("extract-text", true, None, None, true, &mut req3).unwrap();
+        assert_eq!(req3["password"], "x");
+        assert!(
+            super::fill_protect_secrets(
+                "inspect",
+                false,
+                None,
+                Some(pw_path.to_str().unwrap()),
+                false,
+                &mut serde_json::json!({"input": {"path": "a.pdf"}}),
+            )
+            .is_err()
+        );
+
+        // Help sections expose CREDENTIAL OPTIONS and render OPERATION OPTIONS.
+        for topic in ["inspect", "extract-text", "render-page"] {
+            let h = usage(Some(topic));
+            assert!(h.contains("CREDENTIAL OPTIONS:"), "{topic} help: {h}");
+            assert!(h.contains("--password-file <file>"), "{topic} help: {h}");
+            assert!(h.contains("--prompt-password"), "{topic} help: {h}");
+        }
+        let rh = usage(Some("render-page"));
+        assert!(rh.contains("--include-annotations"), "{rh}");
+        assert!(rh.contains("--include-forms"), "{rh}");
+        assert!(rh.contains("--crop <L,B,R,T>"), "{rh}");
+    }
+
+    #[test]
+    fn human_result_renders_inspect_tagged_metadata_scan_hint_and_outline() {
+        let full_scan = serde_json::json!({
+            "operationId": "inspectPdf",
+            "result": {
+                "pageCount": 2,
+                "bytes": 2048,
+                "pdfVersion": "1.7",
+                "structuralStatus": "valid",
+                "encrypted": true,
+                "tagged": true,
+                "forms": "absent",
+                "signatures": "absent",
+                "actions": "absent",
+                "hasMetadata": true,
+                "metadata": {
+                    "title": "Quarterly\u{1b}[31m Report",
+                    "author": "Docs Team",
+                    "keywords": "finance, scan",
+                    "creationDate": "D:20260101000000Z"
+                },
+                "hasOutline": true,
+                "outlineTruncated": true,
+                "outline": [
+                    {"title": "Part I", "level": 1, "page": 1},
+                    {"title": "Section 1.1", "level": 2, "page": 2},
+                    {"title": "External Annex", "level": 2},
+                    {"title": "Ch 3", "level": 1, "page": 2},
+                    {"title": "Ch 4", "level": 1, "page": 2},
+                    {"title": "Ch 5", "level": 1, "page": 2},
+                    {"title": "Ch 6", "level": 1, "page": 2},
+                    {"title": "Ch 7", "level": 1, "page": 2},
+                    {"title": "Ch 8", "level": 1, "page": 2}
+                ],
+                "hasAttachments": false,
+                "pages": [
+                    {"pageNumber": 1, "rotation": 0, "widthPoints": 612, "heightPoints": 792, "fontCount": 0, "imageCount": 1},
+                    {"pageNumber": 2, "rotation": 0, "widthPoints": 612, "heightPoints": 792, "fontCount": 0, "imageCount": 2}
+                ]
+            }
+        });
+        let s = super::human_result(&full_scan, None).unwrap();
+        assert!(
+            s.contains("encrypted · tagged · metadata · outline (9+)"),
+            "{s}"
+        );
+        assert!(s.contains("title: Quarterly\\u{1b}[31m Report"), "{s}");
+        assert!(s.contains("keywords: finance, scan"), "{s}");
+        assert!(
+            s.contains("scan hint: all 2 page(s) contain images without font resources"),
+            "{s}"
+        );
+        assert!(
+            s.contains("  Part I (p. 1)\n    Section 1.1 (p. 2)\n    External Annex\n"),
+            "{s}"
+        );
+        assert!(s.contains("… 1+ more outline entries"), "{s}");
+
+        let partial_scan = serde_json::json!({
+            "operationId": "inspectPdf",
+            "result": {
+                "pageCount": 4,
+                "bytes": 1024,
+                "pdfVersion": "1.7",
+                "structuralStatus": "valid",
+                "encrypted": false,
+                "tagged": false,
+                "forms": "absent",
+                "signatures": "absent",
+                "actions": "absent",
+                "hasMetadata": false,
+                "hasOutline": false,
+                "outline": [],
+                "hasAttachments": false,
+                "pages": [
+                    {"pageNumber": 1, "rotation": 0, "widthPoints": 612, "heightPoints": 792, "fontCount": 0, "imageCount": 1},
+                    {"pageNumber": 2, "rotation": 0, "widthPoints": 612, "heightPoints": 792, "fontCount": 0, "imageCount": 1},
+                    {"pageNumber": 3, "rotation": 0, "widthPoints": 612, "heightPoints": 792, "fontCount": 2, "imageCount": 1},
+                    {"pageNumber": 4, "rotation": 0, "widthPoints": 612, "heightPoints": 792, "fontCount": 0, "imageCount": 1}
+                ]
+            }
+        });
+        let s2 = super::human_result(&partial_scan, None).unwrap();
+        assert!(
+            s2.contains("scan hint: page(s) 1-2, 4 contain images without font resources"),
+            "{s2}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prompt_secret_fails_closed_on_non_tty_and_extract_text_escapes_controls() {
+        use std::io::Read as _;
+        let mut non_tty = tempfile::tempfile().unwrap();
+        let err = super::prompt_secret_from_file("Password: ", &mut non_tty)
+            .unwrap_err()
+            .message();
+        assert!(err.contains("cannot disable terminal echo"), "{err}");
+        let mut written = Vec::new();
+        non_tty.read_to_end(&mut written).unwrap();
+        assert!(written.is_empty());
+
+        let extracted = serde_json::json!({
+            "operationId": "extractText",
+            "result": {
+                "engine": "pdfium",
+                "pages": [{
+                    "page": 1,
+                    "text": "Line 1\r\n\tIndented\rFake\x1b[31mRed\x07\u{009b}CSI",
+                    "spans": []
+                }]
+            }
+        });
+        let s = super::human_result(&extracted, None).unwrap();
+        assert!(
+            s.contains("Line 1\n\tIndented\\rFake\\u{1b}[31mRed\\u{7}\\u{9b}CSI"),
+            "{s}"
+        );
+        assert!(!s.contains('\x1b') && !s.contains('\x07') && !s.contains('\r'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prompt_secret_nonblocking_restores_flags_and_handles_signal_race() {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        let mfd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+        assert!(mfd >= 0);
+        let mut master = unsafe { std::fs::File::from_raw_fd(mfd) };
+        assert_eq!(unsafe { libc::grantpt(mfd) }, 0);
+        assert_eq!(unsafe { libc::unlockpt(mfd) }, 0);
+        let name_ptr = unsafe { libc::ptsname(mfd) };
+        assert!(!name_ptr.is_null());
+        let slave_path = unsafe { std::ffi::CStr::from_ptr(name_ptr) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let mut slave = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&slave_path)
+            .unwrap();
+        let slave_fd = slave.as_raw_fd();
+
+        // 1. Normal entry returns password and restores ECHO + blocking mode.
+        master.write_all(b"pw\n").unwrap();
+        master.flush().unwrap();
+        let pw = super::prompt_secret_from_file("Password: ", &mut slave).unwrap();
+        assert_eq!(pw, "pw");
+        let fl_after = unsafe { libc::fcntl(slave_fd, libc::F_GETFL) };
+        assert!(fl_after >= 0 && (fl_after & libc::O_NONBLOCK) == 0);
+        let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::tcgetattr(slave_fd, &mut t) }, 0);
+        assert!((t.c_lflag & libc::ECHO) != 0);
+
+        // 2. When prompt_signal_handler flushes queued input right after entering read loop,
+        //    nonblocking read avoids blocking for a second line, restores ECHO & blocking mode,
+        //    and leaves no bytes in the TTY input queue.
+        let waiter = std::thread::spawn(move || {
+            for _ in 0..200 {
+                let mut cur: libc::termios = unsafe { std::mem::zeroed() };
+                if unsafe { libc::tcgetattr(mfd, &mut cur) } == 0 && (cur.c_lflag & libc::ECHO) == 0
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            master.write_all(b"secret").unwrap();
+            master.flush().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            super::prompt_signal_handler(libc::SIGINT);
+            master
+        });
+        let err = super::prompt_secret_from_file("Password: ", &mut slave)
+            .unwrap_err()
+            .message();
+        let mut master = waiter.join().unwrap();
+        assert!(err.contains("cancelled"), "{err}");
+        assert_eq!(super::take_prompt_signal(), Some(libc::SIGINT));
+
+        let fl_sig = unsafe { libc::fcntl(slave_fd, libc::F_GETFL) };
+        assert!(fl_sig >= 0 && (fl_sig & libc::O_NONBLOCK) == 0);
+        let mut t_sig: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::tcgetattr(slave_fd, &mut t_sig) }, 0);
+        assert!((t_sig.c_lflag & libc::ECHO) != 0);
+
+        // Definitively prove the unterminated canonical "secret" prefix was flushed.
+        master.write_all(b"clean\n").unwrap();
+        master.flush().unwrap();
+        let mut buf = [0u8; 32];
+        let n = slave.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"clean\n");
+
+        // 3. Signal injected strictly AFTER EchoGuard::drop clears PROMPT_FD and skips
+        //    its pre-restore flush still triggers the post-restoration tcflush.
+        master.write_all(b"queued-secret\n").unwrap();
+        master.flush().unwrap();
+        let zero_action: libc::sigaction = unsafe { std::mem::zeroed() };
+        let lock = super::PROMPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::PROMPT_SIGNAL.store(0, std::sync::atomic::Ordering::SeqCst);
+        super::PROMPT_FD.store(slave_fd, std::sync::atomic::Ordering::Release);
+        let guard = super::EchoGuard {
+            fd: slave_fd,
+            saved: t_sig,
+            saved_fl: Some(fl_sig),
+            echo_modified: true,
+            completed: true,
+            prev_actions: [
+                (libc::SIGINT, zero_action, false),
+                (libc::SIGTERM, zero_action, false),
+                (libc::SIGHUP, zero_action, false),
+            ],
+            after_first_flush: Some(Box::new(|| super::prompt_signal_handler(libc::SIGINT))),
+            _lock: lock,
+        };
+        drop(guard);
+        assert_eq!(super::take_prompt_signal(), Some(libc::SIGINT));
+
+        master.write_all(b"after\n").unwrap();
+        master.flush().unwrap();
+        let n2 = slave.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n2], b"after\n");
     }
 }

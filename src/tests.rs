@@ -40,7 +40,9 @@ fn rung_choice_prefers_gentlest_fit() {
 mod content_operations {
     use crate::{
         BackendRegistry, Dispatcher,
-        backend::{Backend, CompressMode, Control, ExtractTextBackend, RenderPageBackend},
+        backend::{
+            Backend, CompressMode, Control, Crop, ExtractTextBackend, RenderPageBackend, RenderSpec,
+        },
         error::{Error, Result},
     };
     use serde_json::{Value, json};
@@ -55,17 +57,24 @@ mod content_operations {
         fn inspect(
             &self,
             path: &Path,
-            _: Option<&str>,
+            password: Option<&str>,
             _: &Control,
             _: bool,
         ) -> Result<(Value, Vec<Value>)> {
             let encrypted = fs::read(path)? == b"encrypted";
+            if encrypted {
+                match password {
+                    None => return Err(Error("ENCRYPTED_UNSUPPORTED", None)),
+                    Some("secret") => {}
+                    Some(_) => return Err(Error("INVALID_PASSWORD", None)),
+                }
+            }
             Ok((
                 json!({
                     "pageCount": 2, "pdfVersion": "1.7", "structuralStatus": "valid",
-                    "encrypted": encrypted, "forms": "present", "signatures": "present",
+                    "encrypted": encrypted, "tagged": false, "forms": "present", "signatures": "present",
                     "signatureValidity": "notChecked", "actions": "absent",
-                    "hasOutline": false, "hasAttachments": false, "metadata": {},
+                    "hasOutline": false, "outline": [], "hasAttachments": false, "metadata": {},
                     "pages": ([1, 2].map(|n| json!({"pageNumber": n, "rotation": 0,
                         "widthPoints": 100, "heightPoints": 100})))
                 }),
@@ -89,8 +98,12 @@ mod content_operations {
         fn encrypt(&self, _: &Path, _: &Path, _: &str, _: &str, _: &Control) -> Result<Vec<Value>> {
             unreachable!()
         }
-        fn decrypt(&self, _: &Path, _: &Path, _: &str, _: &Control) -> Result<Vec<Value>> {
-            unreachable!()
+        fn decrypt(&self, _: &Path, out: &Path, password: &str, _: &Control) -> Result<Vec<Value>> {
+            if password != "secret" {
+                return Err(Error("INVALID_PASSWORD", None));
+            }
+            fs::write(out, b"original")?;
+            Ok(vec![])
         }
     }
 
@@ -102,7 +115,12 @@ mod content_operations {
             pages: &[u64],
             _: &Control,
         ) -> Result<(Vec<Value>, Vec<Value>)> {
-            assert_eq!(path.file_name().unwrap(), "input-0.pdf");
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert!(
+                matches!(name, "input-0.pdf" | "unlocked-0.pdf"),
+                "unexpected staged input {name}"
+            );
+            assert_eq!(fs::read(path).unwrap(), b"original");
             if self.0 == "fails" {
                 return Err(Error("INTERNAL", None));
             }
@@ -176,7 +194,16 @@ mod content_operations {
         assert_eq!(call(&request).unwrap_err().0, "INVALID_REQUEST");
         request["input"]["path"] = json!("encrypted.pdf");
         request["pages"] = json!([1]);
-        assert_eq!(call(&request).unwrap_err().0, "ENCRYPTED_UNSUPPORTED");
+        let enc_err = call(&request).unwrap_err();
+        assert_eq!(enc_err.0, "ENCRYPTED_UNSUPPORTED");
+        assert!(enc_err.message().contains("--password-file"));
+        request["password"] = json!("wrong");
+        assert_eq!(call(&request).unwrap_err().0, "INVALID_PASSWORD");
+        request["password"] = json!("secret");
+        assert_eq!(
+            call(&request).unwrap()["result"]["pages"][0]["text"],
+            "first"
+        );
         assert_eq!(fs::read(root.path().join("doc.pdf")).unwrap(), b"original");
     }
 
@@ -187,14 +214,26 @@ mod content_operations {
         fn render_page(
             &self,
             input: &Path,
-            page: u64,
-            dpi: u32,
+            spec: &RenderSpec,
             output: &Path,
             control: &Control,
         ) -> Result<Vec<Value>> {
-            assert_eq!(page, 2);
-            assert_eq!(dpi, 144);
+            assert_eq!(spec.page, 2);
+            assert_eq!(spec.dpi, 144);
             assert_eq!(input.parent(), output.parent());
+            if self.0 == "cropped" {
+                assert!(spec.include_annotations);
+                assert!(spec.include_forms);
+                assert_eq!(
+                    spec.crop,
+                    Some(Crop {
+                        left: 10.0,
+                        bottom: 20.0,
+                        right: 80.0,
+                        top: 90.0
+                    })
+                );
+            }
             match self.0 {
                 "invalid" => fs::write(output, b"not an image")?,
                 "oversized" => {
@@ -219,7 +258,7 @@ mod content_operations {
         let output = root.path().join("page.png");
         fs::write(&input, b"original").unwrap();
         let mut registry = BackendRegistry::with_structural(Arc::new(Inspect));
-        for id in ["default", "invalid", "oversized", "cancelled"] {
+        for id in ["default", "cropped", "invalid", "oversized", "cancelled"] {
             registry
                 .register_renderer(id, Arc::new(Render(id)))
                 .unwrap();
@@ -239,6 +278,28 @@ mod content_operations {
         assert_eq!(result["result"]["mediaType"], "image/png");
         assert_eq!(fs::read(&output).unwrap(), WHITE_PIXEL);
         assert_eq!(run(&request, false).unwrap_err().0, "OUTPUT_EXISTS");
+        fs::write(root.path().join("encrypted.pdf"), b"encrypted").unwrap();
+        let cropped_req = json!({
+            "input": {"path": "encrypted.pdf"},
+            "password": "secret",
+            "page": 2,
+            "engine": "cropped",
+            "includeAnnotations": true,
+            "includeForms": true,
+            "crop": {"left": 10.0, "bottom": 20.0, "right": 80.0, "top": 90.0},
+            "output": {"path": "cropped.png"}
+        });
+        assert_eq!(
+            run(&cropped_req, false).unwrap()["result"]["engine"],
+            "cropped"
+        );
+        let bad_crop = json!({
+            "input": {"path": "doc.pdf"},
+            "page": 2,
+            "crop": {"left": 80.0, "bottom": 20.0, "right": 10.0, "top": 90.0},
+            "output": {"path": "bad.png"}
+        });
+        assert_eq!(run(&bad_crop, true).unwrap_err().0, "INVALID_REQUEST");
         fs::hard_link(&input, root.path().join("alias.png")).unwrap();
         request["output"] = json!({"path":"alias.png","replaceExisting":true});
         assert_eq!(run(&request, false).unwrap_err().0, "ACCESS_DENIED");
@@ -260,9 +321,9 @@ mod content_operations {
 
 fn preservation_report() -> serde_json::Value {
     json!({"sha256":"0".repeat(64),"bytes":1,"pageCount":1,"pdfVersion":"1.7",
-        "structuralStatus":"valid","encrypted":false,"forms":"absent","signatures":"absent",
-        "signatureValidity":"notChecked","actions":"absent","hasOutline":false,"hasAttachments":false,
-        "metadata":{},"pages":[{"pageNumber":1,"rotation":0,"annotationCount":0}]})
+        "structuralStatus":"valid","encrypted":false,"tagged":false,"forms":"absent","signatures":"absent",
+        "signatureValidity":"notChecked","actions":"absent","hasOutline":false,"outline":[],"hasAttachments":false,
+        "metadata":{},"preservationEvidence":{"bookmarks":"[]"},"pages":[{"pageNumber":1,"rotation":0,"annotationCount":0}]})
 }
 
 struct PreservationBackend {
@@ -366,14 +427,28 @@ fn preservation_statuses_and_required_failure_do_not_publish() {
         preservation_status(&[unknown], &rich, None)["annotations"],
         "omitted"
     );
+    let mut open_report = rich.clone();
+    open_report["preservationEvidence"]["bookmarks"] =
+        json!(r#"[{"l":1,"o":true,"t":"abc","p":1,"d":"def"}]"#);
+    let mut collapsed_report = open_report.clone();
+    collapsed_report["preservationEvidence"]["bookmarks"] =
+        json!(r#"[{"l":1,"o":false,"t":"abc","p":1,"d":"def"}]"#);
+    assert_eq!(
+        preservation_status(&[open_report.clone()], &open_report, None)["bookmarks"],
+        "preserved"
+    );
+    assert_eq!(
+        preservation_status(&[open_report], &collapsed_report, None)["bookmarks"],
+        "omitted"
+    );
     let t = tempfile::tempdir().unwrap();
     fs::write(t.path().join("in.pdf"), b"original").unwrap();
     fs::write(t.path().join("existing.pdf"), b"existing").unwrap();
     let d = Dispatcher::with_backend(
         t.path(),
         std::sync::Arc::new(PreservationBackend {
-            input: rich,
-            output: empty,
+            input: rich.clone(),
+            output: empty.clone(),
             bytes: b"transformed".to_vec(),
         }),
     )
@@ -427,6 +502,43 @@ fn preservation_statuses_and_required_failure_do_not_publish() {
         "extractPdf",
         &json!({"input":{"path":"in.pdf"},"pages":[1],"output":{"path":"out.pdf"},"preserve":{"unknown":true}})
     ));
+
+    let mut unreadable_outline = empty.clone();
+    unreadable_outline["preservationEvidence"] = json!({});
+    assert_eq!(
+        preservation_status(std::slice::from_ref(&unreadable_outline), &empty, None)["bookmarks"],
+        "omitted"
+    );
+    assert_eq!(
+        preservation_status(&[rich.clone(), unreadable_outline.clone()], &rich, None)["bookmarks"],
+        "omitted"
+    );
+    let d_unknown_outline = Dispatcher::with_backend(
+        t.path(),
+        std::sync::Arc::new(PreservationBackend {
+            input: unreadable_outline,
+            output: empty,
+            bytes: b"transformed".to_vec(),
+        }),
+    )
+    .unwrap();
+    let req = json!({
+        "input": {"path": "in.pdf"},
+        "pages": [1],
+        "output": {"path": "existing.pdf", "replaceExisting": true},
+        "preserve": {"bookmarks": true}
+    });
+    assert_eq!(
+        d_unknown_outline
+            .dispatch("extractPdf", &req, false, &Control::default())
+            .unwrap_err()
+            .0,
+        "PRESERVATION_UNMET"
+    );
+    assert_eq!(
+        fs::read(t.path().join("existing.pdf")).unwrap(),
+        b"existing"
+    );
 }
 
 #[test]
@@ -947,15 +1059,17 @@ fn split_destination_collision_and_rollback() {
                     "pdfVersion": "1.7",
                     "structuralStatus": "valid",
                     "encrypted": false,
+                    "tagged": self.0,
                     "forms": "absent",
                     "signatures": "absent",
                     "signatureValidity": "notChecked",
                     "actions": "absent",
                     "hasOutline": false,
+                    "outline": [],
                     "hasAttachments": false,
                     "metadata": {},
+                    "preservationEvidence": {"bookmarks": "[]"},
                     "pages": page_infos,
-                    "_tagged": self.0
                 }),
                 vec![],
             ))
@@ -1215,10 +1329,11 @@ fn protect_dispatch_paths() {
             let mut r = json!({
                 "sha256":"0".repeat(64),"bytes":1,"pageCount":1,
                 "pdfVersion":"1.7","structuralStatus":"valid",
-                "encrypted":sealed,"forms":"absent","signatures":"absent",
+                "encrypted":sealed,"tagged":false,"forms":"absent","signatures":"absent",
                 "signatureValidity":"notChecked","actions":"absent",
-                "hasOutline":false,"hasAttachments":false,
+                "hasOutline":false,"outline":[],"hasAttachments":false,
                 "hasMetadata":false,"metadata":{},
+                "preservationEvidence":{"bookmarks":"[]"},
                 "pages":[{"pageNumber":1,"rotation":0,"annotationCount":0}]
             });
             if data == b"signed-marker" {

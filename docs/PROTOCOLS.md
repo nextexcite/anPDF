@@ -44,15 +44,15 @@ CLI operations also accept positional shorthand instead of `--request-json`/`--r
 
 | CLI shorthand | Request fields |
 |---|---|
-| `anpdf inspect <doc.pdf>` | `input` |
+| `anpdf inspect <doc.pdf>` | `input` (+`--deep-check`, `--password-file` / `--prompt-password`) |
 | `anpdf merge <a.pdf> <b.pdf> [...] [-o <out.pdf>]` | `inputs` (2–20), `output` (`-o` or trailing positional) |
 | `anpdf extract <doc.pdf> <pages> [-o <out.pdf>]` | `input`, `pages`, `output` |
 | `anpdf split <doc.pdf> <out=pages>...` | `input`, `parts` (2–20 `output=pages` pairs) |
 | `anpdf remove-pages <doc.pdf> <pages> [-o <out.pdf>]` | `input`, `pages`, `output` |
 | `anpdf reorder <doc.pdf> <ordered-pages> [-o <out.pdf>]` | `input`, `pages` (full permutation in output order), `output` |
 | `anpdf compress <doc.pdf> [<out.pdf>]` | `input`, `output` (defaults to `<name>-compressed.pdf`; `--mode`, `--jpeg-quality`, `--level`, `--max-bytes`, `--on-target-miss`, `--allow-larger` map to `mode`, `jpegQuality`, `compressionLevel`, `maxOutputBytes`, `onTargetMiss`, `allowLargerOutput`) |
-| `anpdf extract-text <doc.pdf> <pages>` | `input`, `pages` (+`--engine`) |
-| `anpdf render-page <doc.pdf> <page> [-o <image>]` | `input`, `page`, `output` (+`--dpi`, `--engine`) |
+| `anpdf extract-text <doc.pdf> <pages>` | `input`, `pages` (+`--engine`, `--password-file` / `--prompt-password`) |
+| `anpdf render-page <doc.pdf> <page> [-o <image>]` | `input`, `page`, `output` (+`--dpi`, `--engine`, `--include-annotations`, `--include-forms`, `--crop L,B,R,T`, `--password-file` / `--prompt-password`) |
 | `anpdf encrypt <doc.pdf> [<out.pdf>]` | `input`, `output` (defaults to `<name>-encrypted.pdf`) |
 | `anpdf decrypt <doc.pdf> [<out.pdf>]` | `input`, `output` (defaults to `<name>-decrypted.pdf`) |
 
@@ -80,7 +80,9 @@ checks the request and destination policy without writing. It does not process
 the PDF or verify credentials, page bounds against the document, preservation,
 or whether a compression target can be met.
 
-### Text and rendering engine
+### Inspection, text, and rendering
+
+`inspectPdf` parses the PDF object graph via `qpdf` (`deepCheck: true` also decodes stream payloads) and reports `pageCount`, `bytes`, `pdfVersion`, `structuralStatus`, `encrypted`, `tagged` (from `/StructTreeRoot` or `/MarkInfo << /Marked true >>`), `forms`, `signatures`, `signatureValidity`, `actions`, `hasMetadata`, `metadata` (`title`, `author`, `subject`, `keywords`, `creator`, `producer`, `creationDate`, `modDate`), `hasOutline`, a flattened pre-order `outline` (`title`, 1-based `level` 1–32, and 1-based `page` when the destination resolves in the page tree; capped at 1,000 entries with `outlineTruncated: true` and an `OUTLINE_TRUNCATED` warning), `hasAttachments`, and per-page geometry plus structural `annotationCount`, `fontCount`, and `imageCount`. `fontCount` and `imageCount` inspect inherited `/Resources` and bounded nested `/Form` XObjects without decoding streams or loading PDFium, so `--no-default-features` builds report identical results and scan-only pages surface `fontCount: 0` alongside `imageCount > 0`. If resource traversal reaches a structural depth, per-page form, or job budget limit, `fontCount` and `imageCount` are omitted for affected pages and a `RESOURCE_COUNTS_OMITTED` warning is emitted rather than returning partial counts. New optional `InspectResult` fields (`tagged`, `outline`, `outlineTruncated`, `fontCount`, `imageCount`, extended `metadata`) remain additive inside `contractVersion: "1.0.0"`, matching pre-1.0 conventions: strict closed-object response validators should refresh schemas from discovery or `contracts/v1/openapi.json`.
 
 `extractText` takes `input` and a strictly increasing list of 1–100 one-based
 `pages`. It returns each requested page's plain text and positioned spans in
@@ -89,16 +91,24 @@ space (origin not rebased to the crop box, x right, y up). A page without
 embedded text can return empty text and spans; there is no OCR. The compact
 success envelope is limited to 8 MiB.
 
-`renderPage` takes `input`, a one-based `page`, `output` and optional
-`dpi` (36–300, default 144). It writes a PNG of the visible page after crop
-and rotation, on white and without annotations, and returns the path, SHA-256,
-byte count, media type and pixel dimensions. Rendering is limited to 8192
-pixels per side, 16,777,216 total pixels and 64 MiB. The normal `output.replaceExisting`
+`renderPage` takes `input`, a one-based `page`, `output`, optional `dpi`
+(36–300, default 144), optional `includeAnnotations` (default `false`),
+optional `includeForms` (default `false`), and optional `crop`
+(`{left, bottom, right, top}` in unrotated PDF default user space, matching
+`extractText` span bounds). It writes a PNG of the visible page (or intersected
+crop region, returning `INVALID_REQUEST` if `crop` lies outside the visible
+page box) after crop and rotation on white, and returns the path, SHA-256,
+byte count, media type and pixel dimensions. Cropping narrows the page box
+before bitmap allocation, so a small region of an oversized page can render
+within the pixel budget. Rendering is limited to 8192 pixels per side,
+16,777,216 total pixels and 64 MiB. The normal `output.replaceExisting`
 policy applies and the original PDF is never overwritten.
 
 Both operations accept an optional `engine` ID and report the selected
 `engine` in the result. CLI and HTTP discovery list configured `engines` in
-preference order; they do not probe engine health. MCP lists both schemas even
+preference order (`renderPage` discovery also includes per-engine
+`engineCapabilities` for `includeAnnotations`, `includeForms`, and `crop`); they
+do not probe engine health. MCP lists both schemas even
 when a backend is not installed. Missing providers, including an explicit
 engine not registered for that capability, return `BACKEND_UNAVAILABLE` before
 opening the input. No request is retried on a different engine. The qpdf-only
@@ -119,8 +129,11 @@ The shared dispatcher preflights PDFs with qpdf, enforces input and destination
 policy, and gives the selected provider only private staging paths and the
 shared job deadline/cancellation control. Signed and form-bearing inputs
 are not blocked by the PDF preservation policy for these non-mutating
-operations; encrypted inputs remain unsupported (encryptPdf/decryptPdf are
-the only password-aware operations). Engine adapters must use
+operations. Encrypted inputs fail with `ENCRYPTED_UNSUPPORTED` when `password`
+is omitted, and open read-only when an authorized `password` is supplied
+(wrong passwords return `INVALID_PASSWORD`; for `extractText` and `renderPage`,
+the dispatcher unlocks into private staging and deletes the temporary copy on
+every exit path without writing a decrypted PDF to the workspace). Engine adapters must use
 bounded workers and enforce raster/text limits before allocating or emitting
 large results. The gateway validates the result schema and bounds, and checks
 the PNG signature and dimensions before atomically publishing the artifact.
@@ -142,9 +155,11 @@ a short-lived subprocess. It does not enable OCR. Missing embedded fonts may
 use system fonts, so control the font environment when comparing pixels across
 machines. With `extractText`, filled form text-field values can appear in
 `text` but are not included in `spans`, so callers cannot locate those values
-from the extraction result. For pages with a non-default PDF `/UserUnit`,
-`renderPage` returns `UNSUPPORTED_OPERATION` rather than an image at the
-wrong DPI.
+from the extraction result. For pages with a non-default PDF `/UserUnit`, or when `includeAnnotations: true`,
+`includeForms: true`, or `crop` is requested, `renderPage` on `pdfoxide`
+returns `UNSUPPORTED_OPERATION` rather than rendering inaccurately or failing
+to isolate form widgets from other annotations (read-only `password` is
+supported).
 The feature build is for evaluation, not the default distribution.
 Run the existing cross-surface fixture suite with `ANPDF_EXPECT_PDFOXIDE=1`
 and `ANPDF_QPDF` pointing at the pinned qpdf.
@@ -195,7 +210,9 @@ confidentiality), while an omitted or cancelled password fails closed.
 an owner-only file carries; both operations re-inspect the output (encrypt
 re-opens it with the new password) so page count, encryption state and
 forms/signatures status are verified post-rewrite, and preservation evidence
-hashing runs through encryption. Passwords are bounded to the PDF
+hashing runs through encryption. `inspectPdf`, `extractText`, and `renderPage`
+also accept an optional `password` (including `""` for owner-only files) to
+read encrypted inputs without writing a decrypted PDF. Passwords are bounded to the PDF
 specification's 127 UTF-8 *bytes* — multi-byte characters count several bytes
 each — and a NUL byte is rejected outright: the backend's C-string handling
 would silently truncate it and could encrypt to a password shorter than
@@ -209,7 +226,8 @@ guarantee. The backend hands them to qpdf through an inherited anonymous
 descriptor (`memfd` on Linux) or a private `0600` staging file created before
 write and cleaned on every exit path, inside a job JSON document so passwords
 with line breaks reach qpdf intact. Interactive CLI sessions get echo-disabled
-prompts; scripts use `--password-file`/`--owner-password-file` (files must be
+prompts (automatic when omitted on `encrypt`/`decrypt`; opt-in via
+`--prompt-password` on `inspect`, `extract-text`, and `render-page`); scripts use `--password-file`/`--owner-password-file` (files must be
 `chmod 600`), `--request-file` or piped stdin. HTTP and MCP requests carry the
 secret fields in the request body; the contract intentionally defines no secret
 file-path fields, so a remote caller cannot name a local filesystem path to

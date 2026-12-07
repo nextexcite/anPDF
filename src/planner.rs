@@ -1,6 +1,7 @@
 use crate::{
     backend::{
-        Backend, ExtractTextBackend, ImageResampler, PageRasterizer, Qpdf, RenderPageBackend,
+        Backend, Crop, ExtractTextBackend, ImageResampler, PageRasterizer, Qpdf, RenderPageBackend,
+        RenderSpec,
     },
     error::{Error, Result},
     parse_pages,
@@ -109,12 +110,50 @@ impl BackendRegistry {
                     .map(crate::request_integer)
                     .transpose()?
                     .unwrap_or(144) as u32;
+                let include_annotations = request["includeAnnotations"].as_bool().unwrap_or(false);
+                let include_forms = request["includeForms"].as_bool().unwrap_or(false);
+                let crop = request
+                    .get("crop")
+                    .map(|c| -> Result<Crop> {
+                        let left = c["left"].as_f64().ok_or(Error("INVALID_REQUEST", None))?;
+                        let bottom = c["bottom"].as_f64().ok_or(Error("INVALID_REQUEST", None))?;
+                        let right = c["right"].as_f64().ok_or(Error("INVALID_REQUEST", None))?;
+                        let top = c["top"].as_f64().ok_or(Error("INVALID_REQUEST", None))?;
+                        if !left.is_finite()
+                            || !bottom.is_finite()
+                            || !right.is_finite()
+                            || !top.is_finite()
+                            || left >= right
+                            || bottom >= top
+                        {
+                            return Err(Error(
+                                "INVALID_REQUEST",
+                                Some(
+                                    "/crop: left must be less than right and bottom must be less than top"
+                                        .into(),
+                                ),
+                            ));
+                        }
+                        Ok(Crop {
+                            left,
+                            bottom,
+                            right,
+                            top,
+                        })
+                    })
+                    .transpose()?;
                 let (engine, backend) = select(&self.render, engine)?;
                 Job::RenderPage {
                     engine,
                     backend,
-                    page,
-                    dpi,
+                    spec: RenderSpec {
+                        page,
+                        dpi,
+                        include_annotations,
+                        include_forms,
+                        crop,
+                        page_boxes: None,
+                    },
                 }
             }
         };
@@ -200,8 +239,7 @@ pub(crate) enum Job<'a> {
     RenderPage {
         engine: &'static str,
         backend: &'a dyn RenderPageBackend,
-        page: u64,
-        dpi: u32,
+        spec: RenderSpec,
     },
 }
 
