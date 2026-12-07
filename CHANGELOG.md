@@ -6,6 +6,8 @@ SemVer prerelease suffixes, not production-qualified releases.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-07
+
 ### Added
 - `inspectPdf` (`anpdf inspect`) now exposes top-level `tagged`, normalized `outline` entries (`title`, 1-based `level`, optional resolved 1-based `page`, capped at 1,000 entries and 32 levels with `outlineTruncated` and `OUTLINE_TRUNCATED` via a flat `qpdf` object-graph walk), extended `metadata` (`keywords`, `creationDate`, `modDate`), and deterministic per-page structural `fontCount` and `imageCount` across CLI, HTTP, and MCP (identical in `--no-default-features` builds without PDFium; bounded resource traversal omits partial counts with `RESOURCE_COUNTS_OMITTED`). `tagged` and `outline` stay optional in `InspectResult` schema (`contractVersion: "1.0.0"`); strict closed-object validators should refresh schemas from discovery.
 - Read-only `password` support on `inspectPdf`, `extractText`, and `renderPage` via `--password-file` (`chmod 600`), `--prompt-password` (fail-closed echo-disabled `/dev/tty` prompt), `--request-file`, piped stdin, and HTTP/MCP request bodies, unlocking content inputs inside private staging without publishing a decrypted PDF (`MFD_CLOEXEC` preserved in the parent on Linux until the intended `qpdf` child's `pre_exec`).
@@ -267,6 +269,7 @@ This is the first plain 0.5.0 milestone. The historical `v0.5.0-alpha.1` tag was
 ### Changed
 - Development milestone versioning without prerelease suffixes below 0.5.0.
 
+[0.5.1]: https://github.com/nextexcite/anPDF/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/nextexcite/anPDF/compare/v0.4.4...v0.5.0
 [0.4.3]: https://github.com/nextexcite/anPDF/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/nextexcite/anPDF/compare/v0.4.1...v0.4.2
