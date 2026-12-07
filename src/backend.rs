@@ -886,54 +886,6 @@ fn parse_qpdf_box(objs: &Value, v: &Value) -> Result<PageBox> {
         Err(Error("INVALID_PDF", None))
     }
 }
-fn resolve_inherited_box(
-    objs: &Value,
-    start_ref: Option<&str>,
-    start: &Value,
-    key: &str,
-) -> Result<Option<PageBox>> {
-    let mut cur = start;
-    let mut seen = std::collections::HashSet::new();
-    if let Some(r) = start_ref {
-        seen.insert(r);
-    }
-    let mut found_box: Option<PageBox> = None;
-    let mut reached_root = false;
-    for _ in 0..64 {
-        let Some(dict) = cur.as_object() else {
-            return Err(Error("INVALID_PDF", None));
-        };
-        if found_box.is_none()
-            && let Some(raw) = dict.get(key)
-            && !raw.is_null()
-        {
-            let resolved = resolve_indirect_strict(objs, raw)?;
-            if !resolved.is_null() {
-                found_box = Some(parse_qpdf_box(objs, resolved)?);
-            }
-        }
-        let Some(parent_val) = dict.get("/Parent") else {
-            reached_root = true;
-            break;
-        };
-        if parent_val.is_null() {
-            reached_root = true;
-            break;
-        }
-        let parent_ref = parent_val
-            .as_str()
-            .filter(|s| is_indirect_ref(s))
-            .ok_or(Error("INVALID_PDF", None))?;
-        if !seen.insert(parent_ref) {
-            return Err(Error("INVALID_PDF", None));
-        }
-        cur = resolve_obj(objs, parent_ref).ok_or(Error("INVALID_PDF", None))?;
-    }
-    if !reached_root {
-        return Err(Error("INVALID_PDF", None));
-    }
-    Ok(found_box)
-}
 fn extract_page_boxes_from_qpdf(
     v: &Value,
     page_num: u64,
@@ -942,35 +894,150 @@ fn extract_page_boxes_from_qpdf(
     let objs = v["qpdf"]
         .as_array()
         .and_then(|a| a.get(1))
+        .filter(|m| m.is_object())
         .ok_or(Error("INVALID_PDF", None))?;
     if objs.as_object().is_some_and(|m| m.len() > MAX_JSON_OBJECTS) {
         return Err(Error("LIMIT_EXCEEDED", None));
     }
-    let page_refs = extract_page_refs(v, objs, control)?;
-    let (page_ref, dict) = page_refs
-        .into_iter()
-        .find(|p| p.page_num == page_num)
-        .and_then(|p| p.dict.map(|d| (p.object, d)))
+    let root_ref = objs
+        .get("trailer")
+        .and_then(|t| t.get("value"))
+        .and_then(|t| t.get("/Root"))
+        .and_then(Value::as_str)
+        .filter(|s| is_indirect_ref(s))
         .ok_or(Error("INVALID_PDF", None))?;
-    let media = resolve_inherited_box(objs, page_ref, dict, "/MediaBox")?
+    let catalog = resolve_obj(objs, root_ref)
+        .and_then(Value::as_object)
         .ok_or(Error("INVALID_PDF", None))?;
-    let visible = match resolve_inherited_box(objs, page_ref, dict, "/CropBox")? {
-        Some(c) => {
-            let (l, b, r, t) = (
-                media.0.max(c.0),
-                media.1.max(c.1),
-                media.2.min(c.2),
-                media.3.min(c.3),
-            );
-            if l < r && b < t {
-                (l, b, r, t)
-            } else {
-                return Err(Error("INVALID_PDF", None));
+    let pages_root = catalog
+        .get("/Pages")
+        .filter(|v| !v.is_null())
+        .ok_or(Error("INVALID_PDF", None))?;
+
+    let mut stack: Vec<(Option<&str>, &Value, Option<usize>, usize)> = vec![(
+        pages_root.as_str().filter(|s| is_indirect_ref(s)),
+        pages_root,
+        None,
+        0,
+    )];
+    let mut nodes: Vec<(&Value, Option<usize>)> = Vec::new();
+    let mut visited_nodes = std::collections::HashSet::new();
+    let mut seen_page_refs = std::collections::HashSet::new();
+    let mut walked = 0usize;
+    let mut leaf_count = 0u64;
+
+    while let Some((maybe_ref, val, parent_idx, depth)) = stack.pop() {
+        walked += 1;
+        if walked.is_multiple_of(256) {
+            control.check()?;
+        }
+        if walked > MAX_PAGE_TREE_NODES {
+            return Err(Error("LIMIT_EXCEEDED", None));
+        }
+        if depth >= 64 {
+            return Err(Error("INVALID_PDF", None));
+        }
+        let dict_val = if let Some(r) = maybe_ref {
+            resolve_obj(objs, r)
+        } else if val.is_object() {
+            Some(val)
+        } else {
+            None
+        }
+        .ok_or(Error("INVALID_PDF", None))?;
+        let dict = dict_val.as_object().ok_or(Error("INVALID_PDF", None))?;
+        match parent_idx {
+            None => {
+                if dict.get("/Parent").is_some_and(|v| !v.is_null()) {
+                    return Err(Error("INVALID_PDF", None));
+                }
+            }
+            Some(pidx) => {
+                let parent_ref = dict
+                    .get("/Parent")
+                    .and_then(Value::as_str)
+                    .filter(|s| is_indirect_ref(s))
+                    .ok_or(Error("INVALID_PDF", None))?;
+                let resolved_parent =
+                    resolve_obj(objs, parent_ref).ok_or(Error("INVALID_PDF", None))?;
+                if !std::ptr::eq(resolved_parent, nodes[pidx].0) {
+                    return Err(Error("INVALID_PDF", None));
+                }
             }
         }
-        None => media,
-    };
-    Ok((media, visible))
+        let cur_idx = nodes.len();
+        nodes.push((dict_val, parent_idx));
+        let ty = dict.get("/Type").and_then(Value::as_str);
+        let is_pages = ty == Some("/Pages") || (ty != Some("/Page") && dict.contains_key("/Kids"));
+        if is_pages {
+            if !visited_nodes.insert(std::ptr::from_ref(dict_val) as usize) {
+                return Err(Error("INVALID_PDF", None));
+            }
+            if let Some(kids_val) = dict.get("/Kids").filter(|v| !v.is_null()) {
+                let kids = resolve_indirect_strict(objs, kids_val)?
+                    .as_array()
+                    .ok_or(Error("INVALID_PDF", None))?;
+                if walked
+                    .saturating_add(stack.len())
+                    .saturating_add(kids.len())
+                    > MAX_PAGE_TREE_NODES
+                {
+                    return Err(Error("LIMIT_EXCEEDED", None));
+                }
+                for kid in kids.iter().rev() {
+                    let kid_ref = kid.as_str().filter(|s| is_indirect_ref(s));
+                    stack.push((kid_ref, kid, Some(cur_idx), depth + 1));
+                }
+            }
+        } else {
+            if let Some(r) = maybe_ref
+                && !seen_page_refs.insert(r)
+            {
+                return Err(Error("INVALID_PDF", None));
+            }
+            leaf_count += 1;
+            if leaf_count > 2000 {
+                return Err(Error("LIMIT_EXCEEDED", None));
+            }
+            if leaf_count == page_num {
+                let resolve_chain = |key: &str| -> Result<Option<PageBox>> {
+                    let mut idx_opt = Some(cur_idx);
+                    while let Some(idx) = idx_opt {
+                        let d = nodes[idx].0.as_object().ok_or(Error("INVALID_PDF", None))?;
+                        if let Some(raw) = d.get(key)
+                            && !raw.is_null()
+                        {
+                            let resolved = resolve_indirect_strict(objs, raw)?;
+                            if !resolved.is_null() {
+                                return Ok(Some(parse_qpdf_box(objs, resolved)?));
+                            }
+                        }
+                        idx_opt = nodes[idx].1;
+                    }
+                    Ok(None)
+                };
+                let media = resolve_chain("/MediaBox")?.ok_or(Error("INVALID_PDF", None))?;
+                let visible = match resolve_chain("/CropBox")? {
+                    Some(c) => {
+                        let (l, b, r, t) = (
+                            media.0.max(c.0),
+                            media.1.max(c.1),
+                            media.2.min(c.2),
+                            media.3.min(c.3),
+                        );
+                        if l < r && b < t {
+                            (l, b, r, t)
+                        } else {
+                            return Err(Error("INVALID_PDF", None));
+                        }
+                    }
+                    None => media,
+                };
+                return Ok((media, visible));
+            }
+        }
+    }
+    Err(Error("INVALID_PDF", None))
 }
 fn qpdf_text_slice(v: &Value) -> Option<&str> {
     let s = v.as_str()?;
@@ -1639,7 +1706,12 @@ fn extract_outlines_from_objects(
             bookmarks_evidence: Some("[]".into()),
         });
     };
-    let Some(outlines_dict) = resolve_dict(objs, outlines_val).and_then(Value::as_object) else {
+    let outlines_dict = match outlines_val {
+        Value::Object(m) => Some(m),
+        Value::String(r) if is_indirect_ref(r) => resolve_obj(objs, r).and_then(Value::as_object),
+        _ => None,
+    };
+    let Some(outlines_dict) = outlines_dict else {
         return Ok(OutlineExtraction {
             has_outline: false,
             outline: Vec::new(),
@@ -1647,12 +1719,32 @@ fn extract_outlines_from_objects(
             bookmarks_evidence: None,
         });
     };
-    let Some(first_entry) = outlines_dict.get("/First").filter(|v| !v.is_null()) else {
+    if let Some(ty) = outlines_dict.get("/Type").filter(|v| !v.is_null())
+        && resolve_indirect_strict(objs, ty)
+            .ok()
+            .and_then(Value::as_str)
+            != Some("/Outlines")
+    {
         return Ok(OutlineExtraction {
             has_outline: false,
             outline: Vec::new(),
             truncated: false,
-            bookmarks_evidence: Some("[]".into()),
+            bookmarks_evidence: None,
+        });
+    }
+    let Some(first_entry) = outlines_dict.get("/First").filter(|v| !v.is_null()) else {
+        let last_absent = outlines_dict.get("/Last").is_none_or(Value::is_null);
+        let count_zero = match outlines_dict.get("/Count").filter(|v| !v.is_null()) {
+            None => true,
+            Some(c) => resolve_indirect_strict(objs, c)
+                .ok()
+                .is_some_and(|v| v.is_null() || v.as_i64() == Some(0)),
+        };
+        return Ok(OutlineExtraction {
+            has_outline: false,
+            outline: Vec::new(),
+            truncated: false,
+            bookmarks_evidence: (last_absent && count_zero).then(|| "[]".into()),
         });
     };
     let Some(first_ref) = first_entry.as_str().filter(|s| is_indirect_ref(s)) else {
@@ -3399,7 +3491,7 @@ mod tests {
         let empty_outlines = json!({
             "trailer": {"value": {"/Root": "1 0 R"}},
             "obj:1 0 R": {"value": {"/Outlines": "5 0 R"}},
-            "obj:5 0 R": {"value": {}}
+            "obj:5 0 R": {"value": {"/Type": "/Outlines", "/Count": 0}}
         });
         let empty_outlines_ext =
             extract_outlines_from_value(&empty_outlines, &pages, &Control::default()).unwrap();
@@ -3416,6 +3508,36 @@ mod tests {
                 "trailer": {"value": {"/Root": "1 0 R"}},
                 "obj:1 0 R": {"value": {"/Outlines": "5 0 R"}},
                 "obj:5 0 R": {"value": {"/First": 123}}
+            }),
+            json!({
+                "trailer": {"value": {"/Root": "1 0 R"}},
+                "obj:1 0 R": {"value": {"/Outlines": "5 0 R"}},
+                "obj:5 0 R": {"value": {"/Last": "6 0 R"}}
+            }),
+            json!({
+                "trailer": {"value": {"/Root": "1 0 R"}},
+                "obj:1 0 R": {"value": {"/Outlines": "5 0 R"}},
+                "obj:5 0 R": {"value": {"/Count": 2}}
+            }),
+            json!({
+                "trailer": {"value": {"/Root": "1 0 R"}},
+                "obj:1 0 R": {"value": {"/Outlines": "5 0 R"}},
+                "obj:5 0 R": {"value": {"/Count": -1}}
+            }),
+            json!({
+                "trailer": {"value": {"/Root": "1 0 R"}},
+                "obj:1 0 R": {"value": {"/Outlines": "5 0 R"}},
+                "obj:5 0 R": {"value": {"/Count": "bad"}}
+            }),
+            json!({
+                "trailer": {"value": {"/Root": "1 0 R"}},
+                "obj:1 0 R": {"value": {"/Outlines": "5 0 R"}},
+                "obj:5 0 R": {"stream": {"dict": {}}}
+            }),
+            json!({
+                "trailer": {"value": {"/Root": "1 0 R"}},
+                "obj:1 0 R": {"value": {"/Outlines": "5 0 R"}},
+                "obj:5 0 R": {"value": {"/Type": "/Pages"}}
             }),
         ] {
             let ext =
@@ -3959,6 +4081,44 @@ mod tests {
                     "obj:3 0 R": {"value": {"/Type": "/Page", "/Parent": "4 0 R", "/MediaBox": [0, 0, 100, 100]}}
                 }]
             }),
+            // Leaf omits /Parent under a /Pages node carrying inherited /CropBox -> rejected.
+            json!({
+                "qpdf": [{}, {
+                    "trailer": {"value": {"/Root": "1 0 R"}},
+                    "obj:1 0 R": {"value": {"/Pages": "2 0 R"}},
+                    "obj:2 0 R": {"value": {"/Type": "/Pages", "/CropBox": [10, 10, 50, 50], "/Kids": ["3 0 R"], "/Count": 1}},
+                    "obj:3 0 R": {"value": {"/Type": "/Page", "/MediaBox": [0, 0, 100, 100]}}
+                }]
+            }),
+            // Leaf /Parent: null under a /Pages node -> rejected.
+            json!({
+                "qpdf": [{}, {
+                    "trailer": {"value": {"/Root": "1 0 R"}},
+                    "obj:1 0 R": {"value": {"/Pages": "2 0 R"}},
+                    "obj:2 0 R": {"value": {"/Type": "/Pages", "/CropBox": [10, 10, 50, 50], "/Kids": ["3 0 R"], "/Count": 1}},
+                    "obj:3 0 R": {"value": {"/Type": "/Page", "/Parent": null, "/MediaBox": [0, 0, 100, 100]}}
+                }]
+            }),
+            // Leaf /Parent skips intermediate /Pages node carrying /CropBox -> rejected.
+            json!({
+                "qpdf": [{}, {
+                    "trailer": {"value": {"/Root": "1 0 R"}},
+                    "obj:1 0 R": {"value": {"/Pages": "2 0 R"}},
+                    "obj:2 0 R": {"value": {"/Type": "/Pages", "/MediaBox": [0, 0, 100, 100], "/Kids": ["4 0 R"], "/Count": 1}},
+                    "obj:4 0 R": {"value": {"/Type": "/Pages", "/Parent": "2 0 R", "/CropBox": [10, 10, 50, 50], "/Kids": ["3 0 R"], "/Count": 1}},
+                    "obj:3 0 R": {"value": {"/Type": "/Page", "/Parent": "2 0 R"}}
+                }]
+            }),
+            // Catalog /Pages root itself has non-null /Parent -> rejected.
+            json!({
+                "qpdf": [{}, {
+                    "trailer": {"value": {"/Root": "1 0 R"}},
+                    "obj:1 0 R": {"value": {"/Pages": "2 0 R"}},
+                    "obj:2 0 R": {"value": {"/Type": "/Pages", "/Parent": "9 0 R", "/Kids": ["3 0 R"], "/Count": 1}},
+                    "obj:3 0 R": {"value": {"/Type": "/Page", "/Parent": "2 0 R", "/MediaBox": [0, 0, 100, 100]}},
+                    "obj:9 0 R": {"value": {"/Type": "/Pages"}}
+                }]
+            }),
         ];
         for bad in cases {
             assert_eq!(
@@ -3968,5 +4128,40 @@ mod tests {
                 "INVALID_PDF"
             );
         }
+
+        // 4. 65-level-deep page tree is rejected even when the leaf defines both boxes.
+        let mut deep = serde_json::Map::new();
+        deep.insert("trailer".into(), json!({"value": {"/Root": "1 0 R"}}));
+        deep.insert("obj:1 0 R".into(), json!({"value": {"/Pages": "10 0 R"}}));
+        for d in 0..64 {
+            let id = 10 + d;
+            let mut node = serde_json::Map::new();
+            node.insert("/Type".into(), json!("/Pages"));
+            node.insert("/Count".into(), json!(1));
+            node.insert("/Kids".into(), json!([format!("{} 0 R", id + 1)]));
+            if d > 0 {
+                node.insert("/Parent".into(), json!(format!("{} 0 R", id - 1)));
+            }
+            deep.insert(
+                format!("obj:{id} 0 R"),
+                json!({"value": Value::Object(node)}),
+            );
+        }
+        deep.insert(
+            "obj:74 0 R".into(),
+            json!({"value": {
+                "/Type": "/Page",
+                "/Parent": "73 0 R",
+                "/MediaBox": [0, 0, 100, 100],
+                "/CropBox": [10, 10, 90, 90]
+            }}),
+        );
+        let deep_val = json!({"qpdf": [{}, Value::Object(deep)]});
+        assert_eq!(
+            extract_page_boxes_from_qpdf(&deep_val, 1, &control)
+                .unwrap_err()
+                .0,
+            "INVALID_PDF"
+        );
     }
 }
