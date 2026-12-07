@@ -2447,6 +2447,7 @@ fn take_prompt_signal() -> Option<i32> {
 struct EchoGuard {
     fd: libc::c_int,
     saved: libc::termios,
+    saved_fl: Option<libc::c_int>,
     echo_modified: bool,
     completed: bool,
     prev_actions: [(libc::c_int, libc::sigaction, bool); 3],
@@ -2459,7 +2460,7 @@ impl Drop for EchoGuard {
         PROMPT_FD.swap(-1, Ordering::AcqRel);
         if self.echo_modified {
             unsafe {
-                if !self.completed {
+                if !self.completed || PROMPT_SIGNAL.load(Ordering::SeqCst) != 0 {
                     libc::tcflush(self.fd, libc::TCIFLUSH);
                 }
                 libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved);
@@ -2469,6 +2470,11 @@ impl Drop for EchoGuard {
             }
         } else {
             PROMPT_NEWLINE.store(false, Ordering::Release);
+        }
+        if let Some(fl) = self.saved_fl {
+            unsafe {
+                libc::fcntl(self.fd, libc::F_SETFL, fl);
+            }
         }
         for (sig, prev, installed) in &self.prev_actions {
             if *installed {
@@ -2520,6 +2526,7 @@ fn prompt_secret_from_file(prompt: &str, tty: &mut std::fs::File) -> Result<Stri
     let mut guard = EchoGuard {
         fd,
         saved,
+        saved_fl: None,
         echo_modified: false,
         completed: false,
         prev_actions: [
@@ -2561,6 +2568,11 @@ fn prompt_secret_from_file(prompt: &str, tty: &mut std::fs::File) -> Result<Stri
     if PROMPT_SIGNAL.load(Ordering::SeqCst) != 0 {
         return Err(bad("password entry cancelled"));
     }
+    let fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if fl < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK) } != 0 {
+        return Err(no_echo());
+    }
+    guard.saved_fl = Some(fl);
     tty.write_all(prompt.as_bytes())?;
     tty.flush()?;
     PROMPT_NEWLINE.store(true, Ordering::Release);
@@ -2590,6 +2602,9 @@ fn prompt_secret_from_file(prompt: &str, tty: &mut std::fs::File) -> Result<Stri
             }
             return Err(err.into());
         }
+        if PROMPT_SIGNAL.load(Ordering::SeqCst) != 0 {
+            return Err(bad("password entry cancelled"));
+        }
         match tty.read(&mut byte) {
             Ok(0) => break,
             Ok(_) => {
@@ -2602,7 +2617,10 @@ fn prompt_secret_from_file(prompt: &str, tty: &mut std::fs::File) -> Result<Stri
                     return Err(bad("password entry too long"));
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::Interrupted
+                    || e.kind() == std::io::ErrorKind::WouldBlock =>
+            {
                 if PROMPT_SIGNAL.load(Ordering::SeqCst) != 0 {
                     return Err(bad("password entry cancelled"));
                 }
@@ -2614,10 +2632,14 @@ fn prompt_secret_from_file(prompt: &str, tty: &mut std::fs::File) -> Result<Stri
     // A bare Enter is an intentionally empty password (an owner-only
     // file); EOF without a newline is a cancelled entry, which is
     // different.
-    if !terminated {
+    if !terminated || PROMPT_SIGNAL.load(Ordering::SeqCst) != 0 {
         return Err(bad("password entry cancelled"));
     }
     guard.completed = true;
+    drop(guard);
+    if PROMPT_SIGNAL.load(Ordering::SeqCst) != 0 {
+        return Err(bad("password entry cancelled"));
+    }
     Ok(String::from_utf8_lossy(&line)
         .trim_end_matches('\r')
         .to_string())
@@ -4679,5 +4701,84 @@ mod tests {
             "{s}"
         );
         assert!(!s.contains('\x1b') && !s.contains('\x07') && !s.contains('\r'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prompt_secret_nonblocking_restores_flags_and_handles_signal_race() {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        let mfd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+        assert!(mfd >= 0);
+        let mut master = unsafe { std::fs::File::from_raw_fd(mfd) };
+        assert_eq!(unsafe { libc::grantpt(mfd) }, 0);
+        assert_eq!(unsafe { libc::unlockpt(mfd) }, 0);
+        let name_ptr = unsafe { libc::ptsname(mfd) };
+        assert!(!name_ptr.is_null());
+        let slave_path = unsafe { std::ffi::CStr::from_ptr(name_ptr) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let mut slave = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&slave_path)
+            .unwrap();
+        let slave_fd = slave.as_raw_fd();
+
+        // 1. Normal entry returns password and restores ECHO + blocking mode.
+        master.write_all(b"pw\n").unwrap();
+        master.flush().unwrap();
+        let pw = super::prompt_secret_from_file("Password: ", &mut slave).unwrap();
+        assert_eq!(pw, "pw");
+        let fl_after = unsafe { libc::fcntl(slave_fd, libc::F_GETFL) };
+        assert!(fl_after >= 0 && (fl_after & libc::O_NONBLOCK) == 0);
+        let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::tcgetattr(slave_fd, &mut t) }, 0);
+        assert!((t.c_lflag & libc::ECHO) != 0);
+
+        // 2. When prompt_signal_handler flushes queued input right after entering read loop,
+        //    nonblocking read avoids blocking for a second line, restores ECHO & blocking mode,
+        //    and leaves no bytes in the TTY input queue.
+        let waiter = std::thread::spawn(move || {
+            for _ in 0..200 {
+                let mut cur: libc::termios = unsafe { std::mem::zeroed() };
+                if unsafe { libc::tcgetattr(mfd, &mut cur) } == 0 && (cur.c_lflag & libc::ECHO) == 0
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            master.write_all(b"secret").unwrap();
+            master.flush().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            super::prompt_signal_handler(libc::SIGINT);
+            master
+        });
+        let err = super::prompt_secret_from_file("Password: ", &mut slave)
+            .unwrap_err()
+            .message();
+        let _master = waiter.join().unwrap();
+        assert!(err.contains("cancelled"), "{err}");
+
+        let fl_sig = unsafe { libc::fcntl(slave_fd, libc::F_GETFL) };
+        assert!(fl_sig >= 0 && (fl_sig & libc::O_NONBLOCK) == 0);
+        let mut t_sig: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::tcgetattr(slave_fd, &mut t_sig) }, 0);
+        assert!((t_sig.c_lflag & libc::ECHO) != 0);
+
+        unsafe {
+            assert_eq!(
+                libc::fcntl(slave_fd, libc::F_SETFL, fl_sig | libc::O_NONBLOCK),
+                0
+            );
+        }
+        let mut extra = [0u8; 8];
+        let rem = slave.read(&mut extra);
+        assert!(
+            matches!(rem, Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "{rem:?}"
+        );
     }
 }

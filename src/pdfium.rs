@@ -955,23 +955,28 @@ fn process_with_pdfium(pdfium: &Pdfium, request: &Value) -> Result<Value> {
                     .map_err(|_| Error("INVALID_REQUEST", None))?;
                 lopdf_page_boxes(input_path, page_num)
                     .or_else(|| {
+                        let pw = page.width().value;
+                        let ph = page.height().value;
+                        if !pw.is_finite() || !ph.is_finite() || pw <= 0.0 || ph <= 0.0 {
+                            return None;
+                        }
                         let m = page
                             .boundaries()
                             .media()
                             .ok()
                             .and_then(|b| pdfium_rect_to_box(b.bounds))?;
-                        let v = match page
-                            .boundaries()
-                            .crop()
-                            .ok()
-                            .and_then(|b| pdfium_rect_to_box(b.bounds))
-                        {
-                            Some(c) => {
+                        let v = match page.boundaries().crop() {
+                            Ok(crop_boundary) => {
+                                let c = pdfium_rect_to_box(crop_boundary.bounds)?;
                                 let (l, b, r, t) =
                                     (m.0.max(c.0), m.1.max(c.1), m.2.min(c.2), m.3.min(c.3));
-                                if l < r && b < t { (l, b, r, t) } else { m }
+                                if l < r && b < t {
+                                    (l, b, r, t)
+                                } else {
+                                    return None;
+                                }
                             }
-                            None => m,
+                            Err(_) => m,
                         };
                         Some((m, v))
                     })
@@ -1558,5 +1563,19 @@ mod tests {
         let bad_crop_path = tmp.path().join("disjoint-cropbox.pdf");
         bad_crop_doc.save(&bad_crop_path).unwrap();
         assert!(lopdf_page_boxes(bad_crop_path.to_str().unwrap(), 1).is_none());
+        let disjoint_png = tmp.path().join("disjoint-cropbox.png");
+        let err = process_with_pdfium(
+            &pdfium,
+            &json!({
+                "input": bad_crop_path.to_str().unwrap(),
+                "page": 1,
+                "dpi": 72,
+                "crop": {"left": 0.0, "bottom": 0.0, "right": 40.0, "top": 40.0},
+                "output": disjoint_png.to_str().unwrap(),
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err.0, "INVALID_PDF");
+        assert!(!disjoint_png.exists());
     }
 }
