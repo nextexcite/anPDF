@@ -133,6 +133,10 @@ impl ExtractTextBackend for PdfOxide {
 }
 
 impl RenderPageBackend for PdfOxide {
+    fn supports_crop(&self) -> bool {
+        false
+    }
+
     fn render_page(
         &self,
         input: &Path,

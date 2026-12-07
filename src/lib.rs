@@ -485,7 +485,7 @@ impl Dispatcher {
             Job::RenderPage {
                 engine,
                 backend,
-                spec,
+                mut spec,
             } => {
                 if spec.page > total_pages {
                     return Err(Error("INVALID_REQUEST", None));
@@ -507,6 +507,11 @@ impl Dispatcher {
                 } else {
                     (paths[0].clone(), StagedUnlock(None))
                 };
+                if spec.crop.is_some() && backend.supports_crop() {
+                    spec.page_boxes =
+                        plan.structural
+                            .page_boxes(&content_input, None, spec.page, control)?;
+                }
                 control.report(
                     "render",
                     format!("rendering page {} at {} dpi", spec.page, spec.dpi),
@@ -1385,13 +1390,19 @@ fn preservation_status(inputs: &[Value], output: &Value, pages: Option<&[u64]>) 
     let metadata_preserved = inputs
         .iter()
         .all(|i| !metadata_present(i) || evidence_matches(i, "metadata"));
+    let bookmarks_absent = |i: &Value| {
+        i["hasOutline"] == false && i["preservationEvidence"]["bookmarks"].as_str() == Some("[]")
+    };
+    let bookmarks = {
+        let exists = inputs.iter().any(|i| !bookmarks_absent(i));
+        let carried = output["hasOutline"] == true
+            && bookmarks_match(&inputs[0], output, pages)
+            && inputs.iter().skip(1).all(bookmarks_absent);
+        status(exists, carried)
+    };
     let feature = |key: &str, aspect: &str| {
         let exists = inputs.iter().any(|i| i[key] != false);
-        let primary_matches = if aspect == "bookmarks" {
-            bookmarks_match(&inputs[0], output, pages)
-        } else {
-            evidence_matches(&inputs[0], aspect)
-        };
+        let primary_matches = evidence_matches(&inputs[0], aspect);
         let carried = output[key] == true
             && primary_matches
             && inputs.iter().skip(1).all(|i| i[key] == false);
@@ -1403,7 +1414,7 @@ fn preservation_status(inputs: &[Value], output: &Value, pages: Option<&[u64]>) 
     let output_annotations = annotation_count(output, None);
     json!({
         "metadata": status(metadata_exists, metadata_preserved),
-        "bookmarks": feature("hasOutline", "bookmarks"),
+        "bookmarks": bookmarks,
         "attachments": feature("hasAttachments", "attachments"),
         "annotations": match (input_annotations, output_annotations) {
             (Some(0), _) => "absent",
