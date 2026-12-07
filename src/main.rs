@@ -2451,6 +2451,8 @@ struct EchoGuard {
     echo_modified: bool,
     completed: bool,
     prev_actions: [(libc::c_int, libc::sigaction, bool); 3],
+    #[cfg(test)]
+    after_first_flush: Option<Box<dyn FnOnce()>>,
     _lock: MutexGuard<'static, ()>,
 }
 
@@ -2470,6 +2472,10 @@ impl Drop for EchoGuard {
             }
         } else {
             PROMPT_NEWLINE.store(false, Ordering::Release);
+        }
+        #[cfg(test)]
+        if let Some(hook) = self.after_first_flush.take() {
+            hook();
         }
         if let Some(fl) = self.saved_fl {
             unsafe {
@@ -2541,6 +2547,8 @@ fn prompt_secret_from_file(prompt: &str, tty: &mut std::fs::File) -> Result<Stri
             (libc::SIGTERM, zero_action, false),
             (libc::SIGHUP, zero_action, false),
         ],
+        #[cfg(test)]
+        after_first_flush: None,
         _lock: lock,
     };
     let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
@@ -4783,11 +4791,14 @@ mod tests {
         let n = slave.read(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"clean\n");
 
-        // 3. Late signal arriving after PROMPT_FD is cleared and completed=true still
-        //    flushes queued TTY input on EchoGuard::drop.
+        // 3. Signal injected strictly AFTER EchoGuard::drop clears PROMPT_FD and skips
+        //    its pre-restore flush still triggers the post-restoration tcflush.
         master.write_all(b"queued-secret\n").unwrap();
         master.flush().unwrap();
         let zero_action: libc::sigaction = unsafe { std::mem::zeroed() };
+        let lock = super::PROMPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::PROMPT_SIGNAL.store(0, std::sync::atomic::Ordering::SeqCst);
+        super::PROMPT_FD.store(slave_fd, std::sync::atomic::Ordering::Release);
         let guard = super::EchoGuard {
             fd: slave_fd,
             saved: t_sig,
@@ -4799,10 +4810,9 @@ mod tests {
                 (libc::SIGTERM, zero_action, false),
                 (libc::SIGHUP, zero_action, false),
             ],
-            _lock: super::PROMPT_LOCK.lock().unwrap_or_else(|e| e.into_inner()),
+            after_first_flush: Some(Box::new(|| super::prompt_signal_handler(libc::SIGINT))),
+            _lock: lock,
         };
-        super::PROMPT_FD.store(-1, std::sync::atomic::Ordering::Release);
-        super::PROMPT_SIGNAL.store(libc::SIGINT, std::sync::atomic::Ordering::SeqCst);
         drop(guard);
         assert_eq!(super::take_prompt_signal(), Some(libc::SIGINT));
 
