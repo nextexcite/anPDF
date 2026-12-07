@@ -871,6 +871,18 @@ fn parse_qpdf_box(objs: &Value, v: &Value) -> Result<PageBox> {
     };
     let num = |elem: &Value| -> Result<f64> {
         let resolved = resolve_indirect_strict(objs, elem)?;
+        if let Some(i) = resolved.as_i64() {
+            if !(-9_007_199_254_740_992..=9_007_199_254_740_992).contains(&i) {
+                return Err(Error("INVALID_PDF", None));
+            }
+            return Ok(i as f64);
+        }
+        if let Some(u) = resolved.as_u64() {
+            if u > 9_007_199_254_740_992 {
+                return Err(Error("INVALID_PDF", None));
+            }
+            return Ok(u as f64);
+        }
         let n = resolved.as_f64().ok_or(Error("INVALID_PDF", None))?;
         if !n.is_finite() {
             return Err(Error("INVALID_PDF", None));
@@ -967,13 +979,19 @@ fn extract_page_boxes_from_qpdf(
         }
         let cur_idx = nodes.len();
         nodes.push((dict_val, parent_idx));
-        let ty = dict.get("/Type").and_then(Value::as_str);
-        let is_pages = ty == Some("/Pages") || (ty != Some("/Page") && dict.contains_key("/Kids"));
-        if is_pages {
-            if !visited_nodes.insert(std::ptr::from_ref(dict_val) as usize) {
-                return Err(Error("INVALID_PDF", None));
-            }
-            if let Some(kids_val) = dict.get("/Kids").filter(|v| !v.is_null()) {
+        let raw_ty = dict.get("/Type").ok_or(Error("INVALID_PDF", None))?;
+        let ty = resolve_indirect_strict(objs, raw_ty)?
+            .as_str()
+            .ok_or(Error("INVALID_PDF", None))?;
+        match ty {
+            "/Pages" => {
+                if !visited_nodes.insert(std::ptr::from_ref(dict_val) as usize) {
+                    return Err(Error("INVALID_PDF", None));
+                }
+                let kids_val = dict
+                    .get("/Kids")
+                    .filter(|v| !v.is_null())
+                    .ok_or(Error("INVALID_PDF", None))?;
                 let kids = resolve_indirect_strict(objs, kids_val)?
                     .as_array()
                     .ok_or(Error("INVALID_PDF", None))?;
@@ -989,52 +1007,57 @@ fn extract_page_boxes_from_qpdf(
                     stack.push((kid_ref, kid, Some(cur_idx), depth + 1));
                 }
             }
-        } else {
-            if let Some(r) = maybe_ref
-                && !seen_page_refs.insert(r)
-            {
-                return Err(Error("INVALID_PDF", None));
-            }
-            leaf_count += 1;
-            if leaf_count > 2000 {
-                return Err(Error("LIMIT_EXCEEDED", None));
-            }
-            if leaf_count == page_num {
-                let resolve_chain = |key: &str| -> Result<Option<PageBox>> {
-                    let mut idx_opt = Some(cur_idx);
-                    while let Some(idx) = idx_opt {
-                        let d = nodes[idx].0.as_object().ok_or(Error("INVALID_PDF", None))?;
-                        if let Some(raw) = d.get(key)
-                            && !raw.is_null()
-                        {
-                            let resolved = resolve_indirect_strict(objs, raw)?;
-                            if !resolved.is_null() {
-                                return Ok(Some(parse_qpdf_box(objs, resolved)?));
+            "/Page" => {
+                if parent_idx.is_none() || dict.get("/Kids").is_some_and(|v| !v.is_null()) {
+                    return Err(Error("INVALID_PDF", None));
+                }
+                if let Some(r) = maybe_ref
+                    && !seen_page_refs.insert(r)
+                {
+                    return Err(Error("INVALID_PDF", None));
+                }
+                leaf_count += 1;
+                if leaf_count > 2000 {
+                    return Err(Error("LIMIT_EXCEEDED", None));
+                }
+                if leaf_count == page_num {
+                    let resolve_chain = |key: &str| -> Result<Option<PageBox>> {
+                        let mut idx_opt = Some(cur_idx);
+                        while let Some(idx) = idx_opt {
+                            let d = nodes[idx].0.as_object().ok_or(Error("INVALID_PDF", None))?;
+                            if let Some(raw) = d.get(key)
+                                && !raw.is_null()
+                            {
+                                let resolved = resolve_indirect_strict(objs, raw)?;
+                                if !resolved.is_null() {
+                                    return Ok(Some(parse_qpdf_box(objs, resolved)?));
+                                }
+                            }
+                            idx_opt = nodes[idx].1;
+                        }
+                        Ok(None)
+                    };
+                    let media = resolve_chain("/MediaBox")?.ok_or(Error("INVALID_PDF", None))?;
+                    let visible = match resolve_chain("/CropBox")? {
+                        Some(c) => {
+                            let (l, b, r, t) = (
+                                media.0.max(c.0),
+                                media.1.max(c.1),
+                                media.2.min(c.2),
+                                media.3.min(c.3),
+                            );
+                            if l < r && b < t {
+                                (l, b, r, t)
+                            } else {
+                                return Err(Error("INVALID_PDF", None));
                             }
                         }
-                        idx_opt = nodes[idx].1;
-                    }
-                    Ok(None)
-                };
-                let media = resolve_chain("/MediaBox")?.ok_or(Error("INVALID_PDF", None))?;
-                let visible = match resolve_chain("/CropBox")? {
-                    Some(c) => {
-                        let (l, b, r, t) = (
-                            media.0.max(c.0),
-                            media.1.max(c.1),
-                            media.2.min(c.2),
-                            media.3.min(c.3),
-                        );
-                        if l < r && b < t {
-                            (l, b, r, t)
-                        } else {
-                            return Err(Error("INVALID_PDF", None));
-                        }
-                    }
-                    None => media,
-                };
-                return Ok((media, visible));
+                        None => media,
+                    };
+                    return Ok((media, visible));
+                }
             }
+            _ => return Err(Error("INVALID_PDF", None)),
         }
     }
     Err(Error("INVALID_PDF", None))
@@ -1756,11 +1779,46 @@ fn extract_outlines_from_objects(
         });
     };
 
+    struct OutlineFrame<'a> {
+        level: u64,
+        obj_ref: &'a str,
+        visible: bool,
+        expected_prev: Option<&'a str>,
+        expected_last: Option<&'a str>,
+    }
+
     let empty_digest = hex_hash(&[]);
     let mut outline = Vec::new();
     let mut truncated = false;
     let mut evidence_items: Vec<Value> = Vec::new();
     let mut evidence_ok = true;
+    let root_last = match outlines_dict.get("/Last").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => match v.as_str().filter(|s| is_indirect_ref(s)) {
+            Some(r) => Some(r),
+            None => {
+                evidence_ok = false;
+                None
+            }
+        },
+    };
+    let expected_root_visible = match outlines_dict.get("/Count").filter(|v| !v.is_null()) {
+        None => None,
+        Some(c) => match resolve_indirect_strict(objs, c) {
+            Ok(v) if v.is_null() => None,
+            Ok(v) => match v.as_i64().filter(|&n| n >= 0) {
+                Some(n) => Some(n as u64),
+                None => {
+                    evidence_ok = false;
+                    None
+                }
+            },
+            Err(_) => {
+                evidence_ok = false;
+                None
+            }
+        },
+    };
     let mut named_dests: Option<NamedDests<'_>> = None;
     let mut canon_budget = MAX_OUTLINE_CANON_BUDGET;
     let mut dest_hash_cache: std::collections::HashMap<usize, Option<String>> =
@@ -1769,10 +1827,17 @@ fn extract_outlines_from_objects(
     let mut title_hash_cache: std::collections::HashMap<usize, Option<String>> =
         std::collections::HashMap::new();
     let mut visited = std::collections::HashSet::new();
-    let mut stack: Vec<(u64, String)> = vec![(1, first_ref.to_string())];
+    let mut stack = vec![OutlineFrame {
+        level: 1,
+        obj_ref: first_ref,
+        visible: true,
+        expected_prev: None,
+        expected_last: root_last,
+    }];
     let mut walked = 0usize;
+    let mut visible_count = 0u64;
 
-    while let Some((level, obj_ref)) = stack.pop() {
+    while let Some(frame) = stack.pop() {
         walked += 1;
         if walked.is_multiple_of(256) {
             control.check()?;
@@ -1782,7 +1847,7 @@ fn extract_outlines_from_objects(
             evidence_ok = false;
             break;
         }
-        if level > MAX_OUTLINE_DEPTH as u64 && !evidence_ok {
+        if frame.level > MAX_OUTLINE_DEPTH as u64 && !evidence_ok {
             truncated = true;
             continue;
         }
@@ -1790,38 +1855,56 @@ fn extract_outlines_from_objects(
             truncated = true;
             break;
         }
-        if !visited.insert(obj_ref.clone()) {
+        if !visited.insert(frame.obj_ref) {
             truncated = true;
             evidence_ok = false;
             continue;
         }
-        let Some(node) = resolve_obj(objs, &obj_ref).and_then(Value::as_object) else {
+        let Some(node) = resolve_obj(objs, frame.obj_ref).and_then(Value::as_object) else {
             truncated = true;
             evidence_ok = false;
             continue;
         };
+        if frame.visible {
+            visible_count += 1;
+        }
+        if let Some(prev_val) = node.get("/Prev").filter(|v| !v.is_null())
+            && prev_val.as_str() != frame.expected_prev
+        {
+            evidence_ok = false;
+        }
         let title_val = node
             .get("/Title")
             .map(|v| resolve_indirect(objs, v))
             .unwrap_or(&Value::Null);
         let raw_title = title_val.as_str().unwrap_or("");
-        let open = match node.get("/Count").map(|v| resolve_indirect(objs, v)) {
-            None | Some(Value::Null) => true,
-            Some(v) => match v.as_i64() {
-                Some(c) => c >= 0,
-                None => {
+        let item_count = match node.get("/Count").filter(|v| !v.is_null()) {
+            None => None,
+            Some(c) => match resolve_indirect_strict(objs, c) {
+                Ok(v) if v.is_null() => None,
+                Ok(v) => match v.as_i64() {
+                    Some(n) => Some(n),
+                    None => {
+                        evidence_ok = false;
+                        None
+                    }
+                },
+                Err(_) => {
                     evidence_ok = false;
-                    true
+                    None
                 }
             },
         };
+        let open = item_count.is_none_or(|c| c >= 0);
         let dest = resolve_outline_dest(
             objs,
             node,
             &page_by_obj,
             &mut named_dests,
             Some(cat),
-            evidence_ok && level <= MAX_EVIDENCE_DEPTH && evidence_items.len() < MAX_EVIDENCE_ITEMS,
+            evidence_ok
+                && frame.level <= MAX_EVIDENCE_DEPTH
+                && evidence_items.len() < MAX_EVIDENCE_ITEMS,
             &mut canon_budget,
             &mut dest_hash_cache,
             control,
@@ -1832,7 +1915,7 @@ fn extract_outlines_from_objects(
             ResolvedDest::None => (None, Some(empty_digest.clone())),
             ResolvedDest::Broken => (None, None),
         };
-        if level <= MAX_OUTLINE_DEPTH as u64 {
+        if frame.level <= MAX_OUTLINE_DEPTH as u64 {
             if outline.len() < MAX_OUTLINE_ITEMS {
                 let disp_title = bounded_utf8_str(
                     qpdf_text_slice(title_val).unwrap_or_default(),
@@ -1840,7 +1923,7 @@ fn extract_outlines_from_objects(
                 );
                 let mut entry = serde_json::Map::new();
                 entry.insert("title".into(), Value::String(disp_title));
-                entry.insert("level".into(), json!(level));
+                entry.insert("level".into(), json!(frame.level));
                 if let Some(p) = page_opt {
                     entry.insert("page".into(), json!(p));
                 }
@@ -1852,7 +1935,7 @@ fn extract_outlines_from_objects(
             truncated = true;
         }
         if evidence_ok {
-            if level > MAX_EVIDENCE_DEPTH || evidence_items.len() >= MAX_EVIDENCE_ITEMS {
+            if frame.level > MAX_EVIDENCE_DEPTH || evidence_items.len() >= MAX_EVIDENCE_ITEMS {
                 evidence_ok = false;
             } else if let Some(dhash) = dest_hash_opt {
                 let title_ptr = std::ptr::from_ref(title_val) as usize;
@@ -1869,7 +1952,7 @@ fn extract_outlines_from_objects(
                 };
                 if let Some(thash) = title_hash {
                     evidence_items.push(json!({
-                        "l": level,
+                        "l": frame.level,
                         "o": open,
                         "t": thash,
                         "p": page_opt,
@@ -1884,20 +1967,47 @@ fn extract_outlines_from_objects(
         }
         if let Some(next_val) = node.get("/Next").filter(|v| !v.is_null()) {
             if let Some(next_ref) = next_val.as_str().filter(|s| is_indirect_ref(s)) {
-                if level <= MAX_OUTLINE_DEPTH as u64 || evidence_ok {
-                    stack.push((level, next_ref.to_string()));
+                if frame.level <= MAX_OUTLINE_DEPTH as u64 || evidence_ok {
+                    stack.push(OutlineFrame {
+                        level: frame.level,
+                        obj_ref: next_ref,
+                        visible: frame.visible,
+                        expected_prev: Some(frame.obj_ref),
+                        expected_last: frame.expected_last,
+                    });
                 }
             } else {
                 evidence_ok = false;
             }
+        } else if frame.expected_last.is_some_and(|exp| exp != frame.obj_ref) {
+            evidence_ok = false;
         }
         if let Some(child_val) = node.get("/First").filter(|v| !v.is_null()) {
+            if item_count == Some(0) {
+                evidence_ok = false;
+            }
+            let child_last = match node.get("/Last").filter(|v| !v.is_null()) {
+                None => None,
+                Some(lv) => match lv.as_str().filter(|s| is_indirect_ref(s)) {
+                    Some(r) => Some(r),
+                    None => {
+                        evidence_ok = false;
+                        None
+                    }
+                },
+            };
             if let Some(child_ref) = child_val.as_str().filter(|s| is_indirect_ref(s)) {
-                let child_level = level.saturating_add(1);
+                let child_level = frame.level.saturating_add(1);
                 if child_level <= MAX_OUTLINE_DEPTH as u64
                     || (evidence_ok && child_level <= MAX_EVIDENCE_DEPTH)
                 {
-                    stack.push((child_level, child_ref.to_string()));
+                    stack.push(OutlineFrame {
+                        level: child_level,
+                        obj_ref: child_ref,
+                        visible: frame.visible && open,
+                        expected_prev: None,
+                        expected_last: child_last,
+                    });
                 } else {
                     truncated = true;
                     if child_level > MAX_EVIDENCE_DEPTH {
@@ -1908,7 +2018,14 @@ fn extract_outlines_from_objects(
                 truncated = true;
                 evidence_ok = false;
             }
+        } else if node.get("/Last").is_some_and(|v| !v.is_null())
+            || item_count.is_some_and(|c| c != 0)
+        {
+            evidence_ok = false;
         }
+    }
+    if expected_root_visible.is_some_and(|exp| exp != visible_count) {
+        evidence_ok = false;
     }
 
     let bookmarks_evidence = if evidence_ok && named_dests.as_ref().is_none_or(|n| n.complete) {
@@ -3545,6 +3662,94 @@ mod tests {
             assert!(!ext.has_outline);
             assert!(ext.bookmarks_evidence.is_none());
         }
+
+        // 6. Contradictory nonempty outlines keep readable prefix but withhold evidence.
+        for bad_nonempty in [
+            // Root /Last points to unvisited sibling "8 0 R".
+            json!({
+                "trailer": {"value": {"/Root": "1 0 R"}},
+                "obj:1 0 R": {"value": {"/Outlines": "5 0 R"}},
+                "obj:5 0 R": {"value": {"/First": "6 0 R", "/Last": "8 0 R", "/Count": 1}},
+                "obj:6 0 R": {"value": {"/Title": "u:A", "/Dest": ["3 0 R", "/Fit"]}},
+                "obj:8 0 R": {"value": {"/Title": "u:Unvisited", "/Dest": ["3 0 R", "/Fit"]}}
+            }),
+            // Root /Last points early ("6 0 R") before "/Next": "7 0 R".
+            json!({
+                "trailer": {"value": {"/Root": "1 0 R"}},
+                "obj:1 0 R": {"value": {"/Outlines": "5 0 R"}},
+                "obj:5 0 R": {"value": {"/First": "6 0 R", "/Last": "6 0 R", "/Count": 2}},
+                "obj:6 0 R": {"value": {"/Title": "u:A", "/Next": "7 0 R", "/Dest": ["3 0 R", "/Fit"]}},
+                "obj:7 0 R": {"value": {"/Title": "u:B", "/Prev": "6 0 R", "/Dest": ["3 0 R", "/Fit"]}}
+            }),
+            // Contradictory root /Count values (5, 0, -1).
+            json!({
+                "trailer": {"value": {"/Root": "1 0 R"}},
+                "obj:1 0 R": {"value": {"/Outlines": "5 0 R"}},
+                "obj:5 0 R": {"value": {"/First": "6 0 R", "/Last": "6 0 R", "/Count": 5}},
+                "obj:6 0 R": {"value": {"/Title": "u:A", "/Dest": ["3 0 R", "/Fit"]}}
+            }),
+            json!({
+                "trailer": {"value": {"/Root": "1 0 R"}},
+                "obj:1 0 R": {"value": {"/Outlines": "5 0 R"}},
+                "obj:5 0 R": {"value": {"/First": "6 0 R", "/Last": "6 0 R", "/Count": 0}},
+                "obj:6 0 R": {"value": {"/Title": "u:A", "/Dest": ["3 0 R", "/Fit"]}}
+            }),
+            json!({
+                "trailer": {"value": {"/Root": "1 0 R"}},
+                "obj:1 0 R": {"value": {"/Outlines": "5 0 R"}},
+                "obj:5 0 R": {"value": {"/First": "6 0 R", "/Last": "6 0 R", "/Count": -1}},
+                "obj:6 0 R": {"value": {"/Title": "u:A", "/Dest": ["3 0 R", "/Fit"]}}
+            }),
+            // /First entry itself has /Prev.
+            json!({
+                "trailer": {"value": {"/Root": "1 0 R"}},
+                "obj:1 0 R": {"value": {"/Outlines": "5 0 R"}},
+                "obj:5 0 R": {"value": {"/First": "6 0 R", "/Last": "6 0 R", "/Count": 1}},
+                "obj:6 0 R": {"value": {"/Title": "u:A", "/Prev": "9 0 R", "/Dest": ["3 0 R", "/Fit"]}}
+            }),
+            // Leaf entry has /Last or nonzero /Count.
+            json!({
+                "trailer": {"value": {"/Root": "1 0 R"}},
+                "obj:1 0 R": {"value": {"/Outlines": "5 0 R"}},
+                "obj:5 0 R": {"value": {"/First": "6 0 R", "/Last": "6 0 R", "/Count": 1}},
+                "obj:6 0 R": {"value": {"/Title": "u:A", "/Last": "8 0 R", "/Dest": ["3 0 R", "/Fit"]}}
+            }),
+            json!({
+                "trailer": {"value": {"/Root": "1 0 R"}},
+                "obj:1 0 R": {"value": {"/Outlines": "5 0 R"}},
+                "obj:5 0 R": {"value": {"/First": "6 0 R", "/Last": "6 0 R", "/Count": 1}},
+                "obj:6 0 R": {"value": {"/Title": "u:A", "/Count": 2, "/Dest": ["3 0 R", "/Fit"]}}
+            }),
+            // Parent item /Last disagrees with child chain.
+            json!({
+                "trailer": {"value": {"/Root": "1 0 R"}},
+                "obj:1 0 R": {"value": {"/Outlines": "5 0 R"}},
+                "obj:5 0 R": {"value": {"/First": "6 0 R", "/Last": "6 0 R", "/Count": 2}},
+                "obj:6 0 R": {"value": {"/Title": "u:P", "/First": "7 0 R", "/Last": "99 0 R", "/Count": 1, "/Dest": ["3 0 R", "/Fit"]}},
+                "obj:7 0 R": {"value": {"/Title": "u:C", "/Dest": ["3 0 R", "/Fit"]}}
+            }),
+        ] {
+            let ext =
+                extract_outlines_from_value(&bad_nonempty, &pages, &Control::default()).unwrap();
+            assert!(ext.has_outline);
+            assert!(!ext.outline.is_empty());
+            assert!(ext.bookmarks_evidence.is_none());
+        }
+
+        // Consistent nonempty outline with a collapsed child subtree (/Count 2) preserves evidence.
+        let consistent_collapsed = json!({
+            "trailer": {"value": {"/Root": "1 0 R"}},
+            "obj:1 0 R": {"value": {"/Outlines": "5 0 R"}},
+            "obj:5 0 R": {"value": {"/First": "6 0 R", "/Last": "8 0 R", "/Count": 2}},
+            "obj:6 0 R": {"value": {"/Title": "u:P", "/First": "7 0 R", "/Last": "7 0 R", "/Count": -1, "/Next": "8 0 R", "/Dest": ["3 0 R", "/Fit"]}},
+            "obj:7 0 R": {"value": {"/Title": "u:HiddenChild", "/Dest": ["3 0 R", "/Fit"]}},
+            "obj:8 0 R": {"value": {"/Title": "u:Next", "/Prev": "6 0 R", "/Count": 0, "/Dest": ["3 0 R", "/Fit"]}}
+        });
+        let consistent_ext =
+            extract_outlines_from_value(&consistent_collapsed, &pages, &Control::default())
+                .unwrap();
+        assert!(consistent_ext.has_outline);
+        assert!(consistent_ext.bookmarks_evidence.is_some());
     }
 
     #[test]
@@ -4117,6 +4322,49 @@ mod tests {
                     "obj:2 0 R": {"value": {"/Type": "/Pages", "/Parent": "9 0 R", "/Kids": ["3 0 R"], "/Count": 1}},
                     "obj:3 0 R": {"value": {"/Type": "/Page", "/Parent": "2 0 R", "/MediaBox": [0, 0, 100, 100]}},
                     "obj:9 0 R": {"value": {"/Type": "/Pages"}}
+                }]
+            }),
+            // Catalog /Pages points directly to /Type /Page -> rejected.
+            json!({
+                "qpdf": [{}, {
+                    "trailer": {"value": {"/Root": "1 0 R"}},
+                    "obj:1 0 R": {"value": {"/Pages": "2 0 R"}},
+                    "obj:2 0 R": {"value": {"/Type": "/Page", "/MediaBox": [0, 0, 100, 100]}}
+                }]
+            }),
+            // Unrelated child node type /Catalog without /Kids -> rejected.
+            json!({
+                "qpdf": [{}, {
+                    "trailer": {"value": {"/Root": "1 0 R"}},
+                    "obj:1 0 R": {"value": {"/Pages": "2 0 R"}},
+                    "obj:2 0 R": {"value": {"/Type": "/Pages", "/Kids": ["3 0 R"], "/Count": 1}},
+                    "obj:3 0 R": {"value": {"/Type": "/Catalog", "/Parent": "2 0 R", "/MediaBox": [0, 0, 100, 100]}}
+                }]
+            }),
+            // Leaf missing /Type -> rejected.
+            json!({
+                "qpdf": [{}, {
+                    "trailer": {"value": {"/Root": "1 0 R"}},
+                    "obj:1 0 R": {"value": {"/Pages": "2 0 R"}},
+                    "obj:2 0 R": {"value": {"/Type": "/Pages", "/Kids": ["3 0 R"], "/Count": 1}},
+                    "obj:3 0 R": {"value": {"/Parent": "2 0 R", "/MediaBox": [0, 0, 100, 100]}}
+                }]
+            }),
+            // /Type /Page with non-null /Kids -> rejected.
+            json!({
+                "qpdf": [{}, {
+                    "trailer": {"value": {"/Root": "1 0 R"}},
+                    "obj:1 0 R": {"value": {"/Pages": "2 0 R"}},
+                    "obj:2 0 R": {"value": {"/Type": "/Pages", "/Kids": ["3 0 R"], "/Count": 1}},
+                    "obj:3 0 R": {"value": {"/Type": "/Page", "/Parent": "2 0 R", "/Kids": [], "/MediaBox": [0, 0, 100, 100]}}
+                }]
+            }),
+            // /Type /Pages missing /Kids -> rejected.
+            json!({
+                "qpdf": [{}, {
+                    "trailer": {"value": {"/Root": "1 0 R"}},
+                    "obj:1 0 R": {"value": {"/Pages": "2 0 R"}},
+                    "obj:2 0 R": {"value": {"/Type": "/Pages"}}
                 }]
             }),
         ];

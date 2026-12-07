@@ -282,16 +282,24 @@ fn lopdf_page_boxes(input: &str, page_number: u64) -> LopdfPageBoxes {
         };
         let cur_idx = nodes.len();
         nodes.push((dict, parent_idx));
-        let ty = dict.get(b"Type").ok().and_then(|v| v.as_name().ok());
-        let is_pages = ty == Some(b"Pages".as_slice())
-            || (ty != Some(b"Page".as_slice()) && dict.get(b"Kids").is_ok());
-        if is_pages {
-            if !visited_pages.insert(node_id) {
-                return LopdfPageBoxes::Invalid;
-            }
-            if let Ok(raw_kids) = dict.get(b"Kids")
-                && !matches!(raw_kids, Object::Null)
-            {
+        let Ok(raw_ty) = dict.get(b"Type") else {
+            return LopdfPageBoxes::Invalid;
+        };
+        let Some(ty) = deref_lopdf_obj(&doc, raw_ty).and_then(|v| v.as_name().ok()) else {
+            return LopdfPageBoxes::Invalid;
+        };
+        match ty {
+            b"Pages" => {
+                if !visited_pages.insert(node_id) {
+                    return LopdfPageBoxes::Invalid;
+                }
+                let Some(raw_kids) = dict
+                    .get(b"Kids")
+                    .ok()
+                    .filter(|v| !matches!(v, Object::Null))
+                else {
+                    return LopdfPageBoxes::Invalid;
+                };
                 let Some(kids_obj) = deref_lopdf_obj(&doc, raw_kids) else {
                     return LopdfPageBoxes::Invalid;
                 };
@@ -316,76 +324,77 @@ fn lopdf_page_boxes(input: &str, page_number: u64) -> LopdfPageBoxes {
                     });
                 }
             }
-        } else {
-            if !seen_leaves.insert(node_id) {
-                return LopdfPageBoxes::Invalid;
-            }
-            leaf_count += 1;
-            if leaf_count == page_number {
-                let deref_num = |o: &Object| -> Option<f64> {
-                    match deref_lopdf_obj(&doc, o)? {
-                        Object::Integer(i) => Some(*i as f64),
-                        Object::Real(f) => Some(f64::from(*f)),
-                        _ => None,
-                    }
-                };
-                let parse_box = |obj: &Object| -> Option<BoxRect> {
-                    let resolved = deref_lopdf_obj(&doc, obj)?;
-                    let [a, b, c, d] = resolved.as_array().ok()?.as_slice() else {
-                        return None;
+            b"Page" => {
+                if parent_idx.is_none()
+                    || dict.get(b"Kids").is_ok_and(|v| !matches!(v, Object::Null))
+                {
+                    return LopdfPageBoxes::Invalid;
+                }
+                if !seen_leaves.insert(node_id) {
+                    return LopdfPageBoxes::Invalid;
+                }
+                leaf_count += 1;
+                if leaf_count == page_number {
+                    let deref_num = |o: &Object| -> Option<f64> {
+                        match deref_lopdf_obj(&doc, o)? {
+                            Object::Integer(i)
+                                if (-9_007_199_254_740_992..=9_007_199_254_740_992).contains(i) =>
+                            {
+                                Some(*i as f64)
+                            }
+                            _ => None,
+                        }
                     };
-                    normalize_rect([deref_num(a)?, deref_num(b)?, deref_num(c)?, deref_num(d)?])
-                };
-                let resolve_chain = |key: &[u8]| -> Option<Option<BoxRect>> {
-                    let mut idx_opt = Some(cur_idx);
-                    while let Some(idx) = idx_opt {
-                        let d = nodes[idx].0;
-                        if let Ok(raw) = d.get(key)
-                            && !matches!(raw, Object::Null)
-                        {
-                            let resolved = deref_lopdf_obj(&doc, raw)?;
-                            if !matches!(resolved, Object::Null) {
-                                return Some(Some(parse_box(resolved)?));
+                    let parse_box = |obj: &Object| -> Option<BoxRect> {
+                        let resolved = deref_lopdf_obj(&doc, obj)?;
+                        let [a, b, c, d] = resolved.as_array().ok()?.as_slice() else {
+                            return None;
+                        };
+                        normalize_rect([deref_num(a)?, deref_num(b)?, deref_num(c)?, deref_num(d)?])
+                    };
+                    let resolve_chain = |key: &[u8]| -> Option<Option<BoxRect>> {
+                        let mut idx_opt = Some(cur_idx);
+                        while let Some(idx) = idx_opt {
+                            let d = nodes[idx].0;
+                            if let Ok(raw) = d.get(key)
+                                && !matches!(raw, Object::Null)
+                            {
+                                let resolved = deref_lopdf_obj(&doc, raw)?;
+                                if !matches!(resolved, Object::Null) {
+                                    return Some(Some(parse_box(resolved)?));
+                                }
+                            }
+                            idx_opt = nodes[idx].1;
+                        }
+                        Some(None)
+                    };
+                    let Some(Some(media)) = resolve_chain(b"MediaBox") else {
+                        return LopdfPageBoxes::Invalid;
+                    };
+                    let visible = match resolve_chain(b"CropBox") {
+                        Some(Some(c)) => {
+                            let (l, b, r, t) = (
+                                media.0.max(c.0),
+                                media.1.max(c.1),
+                                media.2.min(c.2),
+                                media.3.min(c.3),
+                            );
+                            if l < r && b < t {
+                                (l, b, r, t)
+                            } else {
+                                return LopdfPageBoxes::Invalid;
                             }
                         }
-                        idx_opt = nodes[idx].1;
-                    }
-                    Some(None)
-                };
-                let Some(Some(media)) = resolve_chain(b"MediaBox") else {
-                    return LopdfPageBoxes::Invalid;
-                };
-                let visible = match resolve_chain(b"CropBox") {
-                    Some(Some(c)) => {
-                        let (l, b, r, t) = (
-                            media.0.max(c.0),
-                            media.1.max(c.1),
-                            media.2.min(c.2),
-                            media.3.min(c.3),
-                        );
-                        if l < r && b < t {
-                            (l, b, r, t)
-                        } else {
-                            return LopdfPageBoxes::Invalid;
-                        }
-                    }
-                    Some(None) => media,
-                    None => return LopdfPageBoxes::Invalid,
-                };
-                return LopdfPageBoxes::Resolved(media, visible);
+                        Some(None) => media,
+                        None => return LopdfPageBoxes::Invalid,
+                    };
+                    return LopdfPageBoxes::Resolved(media, visible);
+                }
             }
+            _ => return LopdfPageBoxes::Invalid,
         }
     }
     LopdfPageBoxes::Invalid
-}
-
-fn pdfium_rect_to_box(rect: PdfRect) -> Option<BoxRect> {
-    normalize_rect([
-        f64::from(rect.left().value),
-        f64::from(rect.bottom().value),
-        f64::from(rect.right().value),
-        f64::from(rect.top().value),
-    ])
 }
 
 fn raster_geometry_supported<'a>(doc: &'a Document, mut page: &'a Dictionary) -> Option<()> {
@@ -1053,14 +1062,14 @@ fn process_with_pdfium(pdfium: &Pdfium, request: &Value) -> Result<Value> {
                 ));
             }
             let (media, visible) = {
-                let (pw, ph) = {
-                    let page = document
-                        .pages()
-                        .get(idx)
-                        .map_err(|_| Error("INVALID_REQUEST", None))?;
-                    (page.width().value, page.height().value)
-                };
                 if let Some(pb) = request.get("pageBoxes") {
+                    let (pw, ph) = {
+                        let page = document
+                            .pages()
+                            .get(idx)
+                            .map_err(|_| Error("INVALID_REQUEST", None))?;
+                        (page.width().value, page.height().value)
+                    };
                     if !pw.is_finite() || !ph.is_finite() || pw <= 0.0 || ph <= 0.0 {
                         return Err(Error("INVALID_PDF", None));
                     }
@@ -1085,38 +1094,14 @@ fn process_with_pdfium(pdfium: &Pdfium, request: &Value) -> Result<Value> {
                     }
                     (m, v)
                 } else {
+                    let _ = document
+                        .pages()
+                        .get(idx)
+                        .map_err(|_| Error("INVALID_REQUEST", None))?;
                     match lopdf_page_boxes(input_path, page_num) {
                         LopdfPageBoxes::Resolved(m, v) => (m, v),
-                        LopdfPageBoxes::Invalid => return Err(Error("INVALID_PDF", None)),
-                        LopdfPageBoxes::Unavailable => {
-                            let page = document
-                                .pages()
-                                .get(idx)
-                                .map_err(|_| Error("INVALID_REQUEST", None))?;
-                            let pw = page.width().value;
-                            let ph = page.height().value;
-                            if !pw.is_finite() || !ph.is_finite() || pw <= 0.0 || ph <= 0.0 {
-                                return Err(Error("INVALID_PDF", None));
-                            }
-                            let m = page
-                                .boundaries()
-                                .media()
-                                .ok()
-                                .and_then(|b| pdfium_rect_to_box(b.bounds))
-                                .ok_or(Error("INVALID_PDF", None))?;
-                            let c = page
-                                .boundaries()
-                                .crop()
-                                .ok()
-                                .and_then(|b| pdfium_rect_to_box(b.bounds))
-                                .ok_or(Error("INVALID_PDF", None))?;
-                            let (l, b, r, t) =
-                                (m.0.max(c.0), m.1.max(c.1), m.2.min(c.2), m.3.min(c.3));
-                            if l < r && b < t {
-                                (m, (l, b, r, t))
-                            } else {
-                                return Err(Error("INVALID_PDF", None));
-                            }
+                        LopdfPageBoxes::Invalid | LopdfPageBoxes::Unavailable => {
+                            return Err(Error("INVALID_PDF", None));
                         }
                     }
                 }
@@ -2058,5 +2043,134 @@ mod tests {
         .unwrap();
         let inward_img = image::open(&inward_ok_png).unwrap();
         assert_eq!((inward_img.width(), inward_img.height()), (4, 40));
+
+        // Direct fallback rejects root-page /Pages, unrelated child node /Type, and
+        // real-valued source /CropBox (lossy f32 in lopdf); exact qpdf-style pageBoxes
+        // rejects crops that cannot be represented without widening past visible bounds.
+        let mut bad_type_doc = absent_crop_doc.clone();
+        let bad_root_page = bad_type_doc.add_object(Dictionary::from_iter(vec![
+            (b"Type".to_vec(), Object::Name(b"Page".to_vec())),
+            (
+                b"MediaBox".to_vec(),
+                Object::Array(vec![0.into(), 0.into(), 100.into(), 100.into()]),
+            ),
+            (b"Contents".to_vec(), Object::Reference(ind_content_id)),
+        ]));
+        bad_type_doc
+            .get_object_mut(ind_cat_id)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("Pages", Object::Reference(bad_root_page));
+        let bad_root_page_path = tmp.path().join("catalog-pages-is-page.pdf");
+        bad_type_doc.save(&bad_root_page_path).unwrap();
+        assert_eq!(
+            lopdf_page_boxes(bad_root_page_path.to_str().unwrap(), 1),
+            LopdfPageBoxes::Invalid
+        );
+        let bad_root_png = tmp.path().join("bad-root.png");
+        let err = process_with_pdfium(
+            &pdfium,
+            &json!({
+                "input": bad_root_page_path.to_str().unwrap(),
+                "page": 1,
+                "dpi": 72,
+                "crop": {"left": 0.0, "bottom": 0.0, "right": 40.0, "top": 40.0},
+                "output": bad_root_png.to_str().unwrap(),
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err.0, "INVALID_PDF");
+        assert!(!bad_root_png.exists());
+
+        let mut wrong_child_doc = absent_crop_doc;
+        wrong_child_doc
+            .get_object_mut(ind_page_id)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("Type", Object::Name(b"Catalog".to_vec()));
+        let wrong_child_path = tmp.path().join("wrong-child-type.pdf");
+        wrong_child_doc.save(&wrong_child_path).unwrap();
+        assert_eq!(
+            lopdf_page_boxes(wrong_child_path.to_str().unwrap(), 1),
+            LopdfPageBoxes::Invalid
+        );
+        let wrong_child_png = tmp.path().join("wrong-child.png");
+        let err = process_with_pdfium(
+            &pdfium,
+            &json!({
+                "input": wrong_child_path.to_str().unwrap(),
+                "page": 1,
+                "dpi": 72,
+                "crop": {"left": 0.0, "bottom": 0.0, "right": 40.0, "top": 40.0},
+                "output": wrong_child_png.to_str().unwrap(),
+            }),
+        )
+        .unwrap_err();
+        assert!(matches!(err.0, "INVALID_PDF" | "INVALID_REQUEST"));
+        assert!(!wrong_child_png.exists());
+
+        let x0_int = i64::from(1u32 << 25);
+        let objs = [
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
+            format!(
+                "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [{x0_int} 0 {} 100] /CropBox [{}.0 0 {}.0 100] >>\nendobj\n",
+                x0_int + 100,
+                x0_int + 1,
+                x0_int + 7,
+            ),
+        ];
+        let mut raw_real_pdf = String::from("%PDF-1.5\n");
+        let mut offs = vec![0usize];
+        for obj in &objs {
+            offs.push(raw_real_pdf.len());
+            raw_real_pdf.push_str(obj);
+        }
+        let xref_off = raw_real_pdf.len();
+        raw_real_pdf.push_str("xref\n0 4\n0000000000 65535 f \n");
+        for off in &offs[1..] {
+            raw_real_pdf.push_str(&format!("{off:010} 00000 n \n"));
+        }
+        raw_real_pdf.push_str(&format!(
+            "trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
+        ));
+        let real_crop_path = tmp.path().join("real-cropbox.pdf");
+        std::fs::write(&real_crop_path, raw_real_pdf).unwrap();
+        assert_eq!(
+            lopdf_page_boxes(real_crop_path.to_str().unwrap(), 1),
+            LopdfPageBoxes::Invalid
+        );
+        let real_fail_png = tmp.path().join("real-fail.png");
+        let err = process_with_pdfium(
+            &pdfium,
+            &json!({
+                "input": real_crop_path.to_str().unwrap(),
+                "page": 1,
+                "dpi": 72,
+                "crop": {"left": x0, "bottom": 0.0, "right": x0 + 100.0, "top": 40.0},
+                "output": real_fail_png.to_str().unwrap(),
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err.0, "INVALID_PDF");
+        assert!(!real_fail_png.exists());
+
+        let exact_vis_fail_png = tmp.path().join("exact-vis-fail.png");
+        let err = process_with_pdfium(
+            &pdfium,
+            &json!({
+                "input": high_path.to_str().unwrap(),
+                "page": 1,
+                "dpi": 72,
+                "crop": {"left": x0, "bottom": 0.0, "right": x0 + 100.0, "top": 40.0},
+                "pageBoxes": {"media": [x0, 0.0, x0 + 100.0, 100.0], "visible": [x0 + 1.0, 0.0, x0 + 7.0, 100.0]},
+                "output": exact_vis_fail_png.to_str().unwrap(),
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err.0, "INVALID_REQUEST");
+        assert!(!exact_vis_fail_png.exists());
     }
 }
