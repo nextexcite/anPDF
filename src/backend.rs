@@ -271,6 +271,18 @@ pub trait Backend: Send + Sync {
         password: &str,
         control: &Control,
     ) -> Result<Vec<Value>>;
+    /// Structural verification of a page's MediaBox and clipped visible box
+    /// (inherited /CropBox intersected with /MediaBox, or MediaBox when
+    /// /CropBox is verified absent). Default returns `None` for mock backends.
+    fn page_boxes(
+        &self,
+        _path: &Path,
+        _password: Option<&str>,
+        _page: u64,
+        _control: &Control,
+    ) -> Result<Option<(PageBox, PageBox)>> {
+        Ok(None)
+    }
 }
 
 /// Raster pass used by the compression size ladder. One call covers the
@@ -319,6 +331,8 @@ pub trait ExtractTextBackend: Send + Sync {
     ) -> Result<(Vec<Value>, Vec<Value>)>;
 }
 
+pub type PageBox = (f64, f64, f64, f64);
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Crop {
     pub left: f64,
@@ -334,11 +348,16 @@ pub struct RenderSpec {
     pub include_annotations: bool,
     pub include_forms: bool,
     pub crop: Option<Crop>,
+    pub page_boxes: Option<(PageBox, PageBox)>,
 }
 
 /// Write a PNG at the private staging path and return warnings, not a workspace path.
 /// Enforce dimensions before allocating pixels; finish any worker before returning.
 pub trait RenderPageBackend: Send + Sync {
+    fn supports_crop(&self) -> bool {
+        true
+    }
+
     fn render_page(
         &self,
         input: &Path,
@@ -744,6 +763,9 @@ fn sig(v: &Value) -> Result<bool> {
     })
 }
 fn resolve_obj<'a>(objs: &'a Value, r: &str) -> Option<&'a Value> {
+    if !is_indirect_ref(r) {
+        return None;
+    }
     objs.get(format!("obj:{r}")).and_then(|o| o.get("value"))
 }
 fn resolve_dict<'a>(objs: &'a Value, v: &'a Value) -> Option<&'a Value> {
@@ -829,6 +851,126 @@ fn inherited_attr<'a>(objs: &'a Value, start: &'a Value, key: &str) -> Option<&'
         InheritedAttr::Found(_, v) => Some(v),
         InheritedAttr::Absent | InheritedAttr::Indeterminate => None,
     }
+}
+fn resolve_indirect_strict<'a>(objs: &'a Value, mut v: &'a Value) -> Result<&'a Value> {
+    for _ in 0..8 {
+        let Some(r) = v.as_str().filter(|s| is_indirect_ref(s)) else {
+            return Ok(v);
+        };
+        v = resolve_obj(objs, r).ok_or(Error("INVALID_PDF", None))?;
+    }
+    if v.as_str().is_some_and(is_indirect_ref) {
+        return Err(Error("INVALID_PDF", None));
+    }
+    Ok(v)
+}
+fn parse_qpdf_box(objs: &Value, v: &Value) -> Result<PageBox> {
+    let v = resolve_indirect_strict(objs, v)?;
+    let [a, b, c, d] = v.as_array().ok_or(Error("INVALID_PDF", None))?.as_slice() else {
+        return Err(Error("INVALID_PDF", None));
+    };
+    let num = |elem: &Value| -> Result<f64> {
+        let resolved = resolve_indirect_strict(objs, elem)?;
+        let n = resolved.as_f64().ok_or(Error("INVALID_PDF", None))?;
+        if !n.is_finite() {
+            return Err(Error("INVALID_PDF", None));
+        }
+        Ok(n)
+    };
+    let [x0, y0, x1, y1] = [num(a)?, num(b)?, num(c)?, num(d)?];
+    let (l, r) = (x0.min(x1), x0.max(x1));
+    let (b, t) = (y0.min(y1), y0.max(y1));
+    if l < r && b < t {
+        Ok((l, b, r, t))
+    } else {
+        Err(Error("INVALID_PDF", None))
+    }
+}
+fn resolve_inherited_box(
+    objs: &Value,
+    start_ref: Option<&str>,
+    start: &Value,
+    key: &str,
+) -> Result<Option<PageBox>> {
+    let mut cur = start;
+    let mut seen = std::collections::HashSet::new();
+    if let Some(r) = start_ref {
+        seen.insert(r);
+    }
+    let mut found_box: Option<PageBox> = None;
+    let mut reached_root = false;
+    for _ in 0..64 {
+        let Some(dict) = cur.as_object() else {
+            return Err(Error("INVALID_PDF", None));
+        };
+        if found_box.is_none()
+            && let Some(raw) = dict.get(key)
+            && !raw.is_null()
+        {
+            let resolved = resolve_indirect_strict(objs, raw)?;
+            if !resolved.is_null() {
+                found_box = Some(parse_qpdf_box(objs, resolved)?);
+            }
+        }
+        let Some(parent_val) = dict.get("/Parent") else {
+            reached_root = true;
+            break;
+        };
+        if parent_val.is_null() {
+            reached_root = true;
+            break;
+        }
+        let parent_ref = parent_val
+            .as_str()
+            .filter(|s| is_indirect_ref(s))
+            .ok_or(Error("INVALID_PDF", None))?;
+        if !seen.insert(parent_ref) {
+            return Err(Error("INVALID_PDF", None));
+        }
+        cur = resolve_obj(objs, parent_ref).ok_or(Error("INVALID_PDF", None))?;
+    }
+    if !reached_root {
+        return Err(Error("INVALID_PDF", None));
+    }
+    Ok(found_box)
+}
+fn extract_page_boxes_from_qpdf(
+    v: &Value,
+    page_num: u64,
+    control: &Control,
+) -> Result<(PageBox, PageBox)> {
+    let objs = v["qpdf"]
+        .as_array()
+        .and_then(|a| a.get(1))
+        .ok_or(Error("INVALID_PDF", None))?;
+    if objs.as_object().is_some_and(|m| m.len() > MAX_JSON_OBJECTS) {
+        return Err(Error("LIMIT_EXCEEDED", None));
+    }
+    let page_refs = extract_page_refs(v, objs, control)?;
+    let (page_ref, dict) = page_refs
+        .into_iter()
+        .find(|p| p.page_num == page_num)
+        .and_then(|p| p.dict.map(|d| (p.object, d)))
+        .ok_or(Error("INVALID_PDF", None))?;
+    let media = resolve_inherited_box(objs, page_ref, dict, "/MediaBox")?
+        .ok_or(Error("INVALID_PDF", None))?;
+    let visible = match resolve_inherited_box(objs, page_ref, dict, "/CropBox")? {
+        Some(c) => {
+            let (l, b, r, t) = (
+                media.0.max(c.0),
+                media.1.max(c.1),
+                media.2.min(c.2),
+                media.3.min(c.3),
+            );
+            if l < r && b < t {
+                (l, b, r, t)
+            } else {
+                return Err(Error("INVALID_PDF", None));
+            }
+        }
+        None => media,
+    };
+    Ok((media, visible))
 }
 fn qpdf_text_slice(v: &Value) -> Option<&str> {
     let s = v.as_str()?;
@@ -1354,7 +1496,11 @@ fn resolve_explicit_dest<'a>(
     let Some(arr) = cur.as_array() else {
         return Ok(ResolvedDest::Broken);
     };
-    let Some(first_ref) = arr.first().and_then(Value::as_str) else {
+    let Some(first_ref) = arr
+        .first()
+        .and_then(Value::as_str)
+        .filter(|s| is_indirect_ref(s))
+    else {
         return Ok(ResolvedDest::Broken);
     };
     let Some(&page_pos) = page_by_obj.get(first_ref) else {
@@ -2324,31 +2470,26 @@ fn inspect_json(v: &Value, warn_code: i32) -> Result<(Value, Vec<Value>)> {
     let (report, warnings, _) = inspect_json_with_evidence(v, warn_code, &Control::default())?;
     Ok((report, warnings))
 }
-impl Backend for Qpdf {
-    fn inspect(
+impl Qpdf {
+    fn run_json_job(
         &self,
-        path: &Path,
+        path: &str,
         password: Option<&str>,
+        json_keys: &[&str],
         control: &Control,
-        deep: bool,
-    ) -> Result<(Value, Vec<Value>)> {
-        let mut warnings = self.qualified(control)?;
-        let path = path
-            .to_str()
-            .ok_or(Error("ACCESS_DENIED", None))?
-            .to_string();
+    ) -> Result<(i32, Value)> {
         // The password reaches qpdf inside a job JSON document carried on
         // an inherited descriptor or private staging file — argv stays
         // clean and line breaks in the password survive (a password file
         // would carry only the first line).
-        let dir = Path::new(&path)
+        let dir = Path::new(path)
             .parent()
             .ok_or(Error("ACCESS_DENIED", None))?;
         let mut job = json!({
             "inputFile": path,
             "json": "latest",
             "jsonStreamData": "none",
-            "jsonKey": ["qpdf", "encrypt", "attachments", "acroform"],
+            "jsonKey": json_keys,
         });
         if let Some(p) = password {
             job["password"] = p.into();
@@ -2369,7 +2510,8 @@ impl Backend for Qpdf {
             }
             // A rejected dump is either an invalid document or one needing a
             // password; --is-encrypted distinguishes (0 encrypted, 2 not).
-            let (encrypted, _, _) = self.run(&["--is-encrypted".into(), path.clone()], control)?;
+            let (encrypted, _, _) =
+                self.run(&["--is-encrypted".into(), path.to_string()], control)?;
             return Err(Error(
                 if encrypted == 0 {
                     "ENCRYPTED_UNSUPPORTED"
@@ -2383,6 +2525,32 @@ impl Backend for Qpdf {
         if v["encrypt"]["encrypted"].as_bool() == Some(true) && password.is_none() {
             return Err(Error("ENCRYPTED_UNSUPPORTED", None));
         }
+        Ok((code, v))
+    }
+}
+
+impl Backend for Qpdf {
+    fn inspect(
+        &self,
+        path: &Path,
+        password: Option<&str>,
+        control: &Control,
+        deep: bool,
+    ) -> Result<(Value, Vec<Value>)> {
+        let mut warnings = self.qualified(control)?;
+        let path = path
+            .to_str()
+            .ok_or(Error("ACCESS_DENIED", None))?
+            .to_string();
+        let dir = Path::new(&path)
+            .parent()
+            .ok_or(Error("ACCESS_DENIED", None))?;
+        let (code, v) = self.run_json_job(
+            &path,
+            password,
+            &["qpdf", "encrypt", "attachments", "acroform"],
+            control,
+        )?;
         // `deep` re-runs qpdf --check, which decodes and validates every
         // stream payload — the slow part on large documents. The default
         // pass parses the object graph only; the dispatcher discloses that
@@ -2424,6 +2592,18 @@ impl Backend for Qpdf {
         report["preservationEvidence"] = evidence;
         warnings.extend(w);
         Ok((report, warnings))
+    }
+    fn page_boxes(
+        &self,
+        path: &Path,
+        password: Option<&str>,
+        page: u64,
+        control: &Control,
+    ) -> Result<Option<(PageBox, PageBox)>> {
+        self.qualified(control)?;
+        let path = path.to_str().ok_or(Error("ACCESS_DENIED", None))?;
+        let (_, v) = self.run_json_job(path, password, &["qpdf", "encrypt"], control)?;
+        Ok(Some(extract_page_boxes_from_qpdf(&v, page, control)?))
     }
     fn transform(
         &self,
@@ -3143,33 +3323,106 @@ mod tests {
         assert!(shared_lookup_ext.bookmarks_evidence.is_some());
         assert_eq!(shared_lookup_ext.outline[0]["page"], 1);
 
-        let mut distinct_lookup = serde_json::Map::new();
-        distinct_lookup.insert("trailer".into(), json!({"value": {"/Root": "1 0 R"}}));
-        distinct_lookup.insert(
-            "obj:1 0 R".into(),
-            json!({"value": {"/Outlines": "5 0 R", "/Names": {"/Dests": {"/Names": [key200k, ["3 0 R", "/Fit"]]}}}}),
+        // 5 distinct inline matches with key200k stay within the 1 MiB lookup budget,
+        // whereas 6 exceed it and fail closed with bookmarks_evidence = None.
+        let build_distinct_inline_doc = |count: usize| {
+            let mut m = serde_json::Map::new();
+            m.insert("trailer".into(), json!({"value": {"/Root": "1 0 R"}}));
+            m.insert(
+                "obj:1 0 R".into(),
+                json!({"value": {"/Outlines": "5 0 R", "/Names": {"/Dests": {"/Names": [key200k.clone(), ["3 0 R", "/Fit"]]}}}}),
+            );
+            m.insert("obj:5 0 R".into(), json!({"value": {"/First": "10 0 R"}}));
+            for i in 0..count {
+                let oid = 10 + i;
+                let mut d = serde_json::Map::new();
+                d.insert("/Title".into(), json!(format!("u:U{i}")));
+                d.insert("/Dest".into(), json!(key200k.clone()));
+                if i + 1 < count {
+                    d.insert("/Next".into(), json!(format!("{} 0 R", oid + 1)));
+                }
+                m.insert(format!("obj:{oid} 0 R"), json!({"value": Value::Object(d)}));
+            }
+            Value::Object(m)
+        };
+        let under_budget_ext =
+            extract_outlines_from_value(&build_distinct_inline_doc(5), &pages, &Control::default())
+                .unwrap();
+        assert_eq!(under_budget_ext.outline[4]["page"], 1);
+        assert!(under_budget_ext.bookmarks_evidence.is_some());
+
+        let over_budget_ext =
+            extract_outlines_from_value(&build_distinct_inline_doc(6), &pages, &Control::default())
+                .unwrap();
+        assert_eq!(over_budget_ext.outline[0]["page"], 1);
+        assert_eq!(over_budget_ext.outline[4]["page"], 1);
+        assert!(over_budget_ext.outline[5].get("page").is_none());
+        assert!(over_budget_ext.bookmarks_evidence.is_none());
+
+        // 4. Shared explicit destination array with a 2 MiB non-ref page string is rejected
+        //    in O(1) without hashing the first element across 2000 outline items.
+        let mut big_dest_arr = serde_json::Map::new();
+        big_dest_arr.insert("trailer".into(), json!({"value": {"/Root": "1 0 R"}}));
+        big_dest_arr.insert("obj:1 0 R".into(), json!({"value": {"/Outlines": "5 0 R"}}));
+        big_dest_arr.insert("obj:5 0 R".into(), json!({"value": {"/First": "10 0 R"}}));
+        big_dest_arr.insert(
+            "obj:9 0 R".into(),
+            json!({"value": [format!("u:{}", "p".repeat(2 * 1024 * 1024)), "/Fit"]}),
         );
-        distinct_lookup.insert("obj:5 0 R".into(), json!({"value": {"/First": "10 0 R"}}));
-        for i in 0..10 {
+        for i in 0..2000 {
             let oid = 10 + i;
             let mut d = serde_json::Map::new();
-            d.insert("/Title".into(), json!(format!("u:U{i}")));
-            d.insert(
-                "/Dest".into(),
-                json!(format!("u:{i:04}{}", "n".repeat(199 * 1024))),
-            );
-            if i + 1 < 10 {
+            d.insert("/Title".into(), json!(format!("u:D{i}")));
+            d.insert("/Dest".into(), json!("9 0 R"));
+            if i + 1 < 2000 {
                 d.insert("/Next".into(), json!(format!("{} 0 R", oid + 1)));
             }
-            distinct_lookup.insert(format!("obj:{oid} 0 R"), json!({"value": Value::Object(d)}));
+            big_dest_arr.insert(format!("obj:{oid} 0 R"), json!({"value": Value::Object(d)}));
         }
-        let distinct_lookup_ext = extract_outlines_from_value(
-            &Value::Object(distinct_lookup),
-            &pages,
-            &Control::default(),
-        )
-        .unwrap();
-        assert!(distinct_lookup_ext.bookmarks_evidence.is_none());
+        let big_dest_arr_ext =
+            extract_outlines_from_value(&Value::Object(big_dest_arr), &pages, &Control::default())
+                .unwrap();
+        assert_eq!(big_dest_arr_ext.outline.len(), 1000);
+        assert!(big_dest_arr_ext.outline[0].get("page").is_none());
+        assert!(big_dest_arr_ext.bookmarks_evidence.is_none());
+
+        // 5. Verified empty outlines emit "[]" evidence, whereas unresolvable outlines emit None.
+        let no_outlines = json!({
+            "trailer": {"value": {"/Root": "1 0 R"}},
+            "obj:1 0 R": {"value": {}}
+        });
+        let no_outlines_ext =
+            extract_outlines_from_value(&no_outlines, &pages, &Control::default()).unwrap();
+        assert!(!no_outlines_ext.has_outline);
+        assert_eq!(no_outlines_ext.bookmarks_evidence.as_deref(), Some("[]"));
+
+        let empty_outlines = json!({
+            "trailer": {"value": {"/Root": "1 0 R"}},
+            "obj:1 0 R": {"value": {"/Outlines": "5 0 R"}},
+            "obj:5 0 R": {"value": {}}
+        });
+        let empty_outlines_ext =
+            extract_outlines_from_value(&empty_outlines, &pages, &Control::default()).unwrap();
+        assert!(!empty_outlines_ext.has_outline);
+        assert_eq!(empty_outlines_ext.bookmarks_evidence.as_deref(), Some("[]"));
+
+        for unreadable in [
+            json!({}),
+            json!({
+                "trailer": {"value": {"/Root": "1 0 R"}},
+                "obj:1 0 R": {"value": {"/Outlines": "99 0 R"}}
+            }),
+            json!({
+                "trailer": {"value": {"/Root": "1 0 R"}},
+                "obj:1 0 R": {"value": {"/Outlines": "5 0 R"}},
+                "obj:5 0 R": {"value": {"/First": 123}}
+            }),
+        ] {
+            let ext =
+                extract_outlines_from_value(&unreadable, &pages, &Control::default()).unwrap();
+            assert!(!ext.has_outline);
+            assert!(ext.bookmarks_evidence.is_none());
+        }
     }
 
     #[test]
@@ -3625,5 +3878,95 @@ mod tests {
         }
         let bomb = json!({"pages": [], "qpdf": [{"pdfversion": "1.7"}, Value::Object(objs)]});
         assert_eq!(inspect_json(&bomb, 0).unwrap_err().0, "LIMIT_EXCEEDED");
+    }
+
+    #[test]
+    fn extract_page_boxes_handles_inheritance_indirects_nulls_and_failures() {
+        use super::{Control, extract_page_boxes_from_qpdf};
+        let control = Control::default();
+
+        // 1. Direct /MediaBox and verified absent /CropBox -> visible equals media.
+        let absent_crop = json!({
+            "qpdf": [{}, {
+                "trailer": {"value": {"/Root": "1 0 R"}},
+                "obj:1 0 R": {"value": {"/Pages": "2 0 R"}},
+                "obj:2 0 R": {"value": {"/Type": "/Pages", "/Kids": ["3 0 R"], "/Count": 1}},
+                "obj:3 0 R": {"value": {"/Type": "/Page", "/Parent": "2 0 R", "/MediaBox": [0, 0, 9000, 9000]}}
+            }]
+        });
+        assert_eq!(
+            extract_page_boxes_from_qpdf(&absent_crop, 1, &control).unwrap(),
+            ((0.0, 0.0, 9000.0, 9000.0), (0.0, 0.0, 9000.0, 9000.0))
+        );
+
+        // 2. Child /CropBox: null inherits parent /CropBox, indirect box, and indirect coordinates.
+        let inherited = json!({
+            "qpdf": [{}, {
+                "trailer": {"value": {"/Root": "1 0 R"}},
+                "obj:1 0 R": {"value": {"/Pages": "2 0 R"}},
+                "obj:2 0 R": {"value": {"/Type": "/Pages", "/MediaBox": [-20, -20, 220, 220], "/CropBox": "4 0 R", "/Kids": ["3 0 R"], "/Count": 1}},
+                "obj:3 0 R": {"value": {"/Type": "/Page", "/Parent": "2 0 R", "/CropBox": null}},
+                "obj:4 0 R": {"value": ["5 0 R", 10, 100, 150]},
+                "obj:5 0 R": {"value": 25}
+            }]
+        });
+        assert_eq!(
+            extract_page_boxes_from_qpdf(&inherited, 1, &control).unwrap(),
+            ((-20.0, -20.0, 220.0, 220.0), (25.0, 10.0, 100.0, 150.0))
+        );
+
+        // 3. Disjoint, malformed, dangling box/coord refs, and parent cycles fail with INVALID_PDF.
+        let cases = [
+            json!({
+                "qpdf": [{}, {
+                    "trailer": {"value": {"/Root": "1 0 R"}},
+                    "obj:1 0 R": {"value": {"/Pages": "2 0 R"}},
+                    "obj:2 0 R": {"value": {"/Type": "/Pages", "/Kids": ["3 0 R"], "/Count": 1}},
+                    "obj:3 0 R": {"value": {"/Type": "/Page", "/Parent": "2 0 R", "/MediaBox": [0, 0, 100, 100], "/CropBox": [110, 110, 150, 150]}}
+                }]
+            }),
+            json!({
+                "qpdf": [{}, {
+                    "trailer": {"value": {"/Root": "1 0 R"}},
+                    "obj:1 0 R": {"value": {"/Pages": "2 0 R"}},
+                    "obj:2 0 R": {"value": {"/Type": "/Pages", "/Kids": ["3 0 R"], "/Count": 1}},
+                    "obj:3 0 R": {"value": {"/Type": "/Page", "/Parent": "2 0 R", "/MediaBox": [0, 0, 100, 100], "/CropBox": "/Invalid"}}
+                }]
+            }),
+            json!({
+                "qpdf": [{}, {
+                    "trailer": {"value": {"/Root": "1 0 R"}},
+                    "obj:1 0 R": {"value": {"/Pages": "2 0 R"}},
+                    "obj:2 0 R": {"value": {"/Type": "/Pages", "/Kids": ["3 0 R"], "/Count": 1}},
+                    "obj:3 0 R": {"value": {"/Type": "/Page", "/Parent": "2 0 R", "/MediaBox": [0, 0, 100, 100], "/CropBox": "999 0 R"}}
+                }]
+            }),
+            json!({
+                "qpdf": [{}, {
+                    "trailer": {"value": {"/Root": "1 0 R"}},
+                    "obj:1 0 R": {"value": {"/Pages": "2 0 R"}},
+                    "obj:2 0 R": {"value": {"/Type": "/Pages", "/Kids": ["3 0 R"], "/Count": 1}},
+                    "obj:3 0 R": {"value": {"/Type": "/Page", "/Parent": "2 0 R", "/MediaBox": [0, 0, 100, 100], "/CropBox": ["999 0 R", 0, 50, 50]}}
+                }]
+            }),
+            json!({
+                "qpdf": [{}, {
+                    "trailer": {"value": {"/Root": "1 0 R"}},
+                    "obj:1 0 R": {"value": {"/Pages": "2 0 R"}},
+                    "obj:2 0 R": {"value": {"/Type": "/Pages", "/Kids": ["3 0 R"], "/Count": 1}},
+                    "obj:4 0 R": {"value": {"/Type": "/Pages", "/Parent": "5 0 R"}},
+                    "obj:5 0 R": {"value": {"/Type": "/Pages", "/Parent": "4 0 R"}},
+                    "obj:3 0 R": {"value": {"/Type": "/Page", "/Parent": "4 0 R", "/MediaBox": [0, 0, 100, 100]}}
+                }]
+            }),
+        ];
+        for bad in cases {
+            assert_eq!(
+                extract_page_boxes_from_qpdf(&bad, 1, &control)
+                    .unwrap_err()
+                    .0,
+                "INVALID_PDF"
+            );
+        }
     }
 }

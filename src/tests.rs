@@ -323,7 +323,7 @@ fn preservation_report() -> serde_json::Value {
     json!({"sha256":"0".repeat(64),"bytes":1,"pageCount":1,"pdfVersion":"1.7",
         "structuralStatus":"valid","encrypted":false,"tagged":false,"forms":"absent","signatures":"absent",
         "signatureValidity":"notChecked","actions":"absent","hasOutline":false,"outline":[],"hasAttachments":false,
-        "metadata":{},"pages":[{"pageNumber":1,"rotation":0,"annotationCount":0}]})
+        "metadata":{},"preservationEvidence":{"bookmarks":"[]"},"pages":[{"pageNumber":1,"rotation":0,"annotationCount":0}]})
 }
 
 struct PreservationBackend {
@@ -447,8 +447,8 @@ fn preservation_statuses_and_required_failure_do_not_publish() {
     let d = Dispatcher::with_backend(
         t.path(),
         std::sync::Arc::new(PreservationBackend {
-            input: rich,
-            output: empty,
+            input: rich.clone(),
+            output: empty.clone(),
             bytes: b"transformed".to_vec(),
         }),
     )
@@ -502,6 +502,43 @@ fn preservation_statuses_and_required_failure_do_not_publish() {
         "extractPdf",
         &json!({"input":{"path":"in.pdf"},"pages":[1],"output":{"path":"out.pdf"},"preserve":{"unknown":true}})
     ));
+
+    let mut unreadable_outline = empty.clone();
+    unreadable_outline["preservationEvidence"] = json!({});
+    assert_eq!(
+        preservation_status(std::slice::from_ref(&unreadable_outline), &empty, None)["bookmarks"],
+        "omitted"
+    );
+    assert_eq!(
+        preservation_status(&[rich.clone(), unreadable_outline.clone()], &rich, None)["bookmarks"],
+        "omitted"
+    );
+    let d_unknown_outline = Dispatcher::with_backend(
+        t.path(),
+        std::sync::Arc::new(PreservationBackend {
+            input: unreadable_outline,
+            output: empty,
+            bytes: b"transformed".to_vec(),
+        }),
+    )
+    .unwrap();
+    let req = json!({
+        "input": {"path": "in.pdf"},
+        "pages": [1],
+        "output": {"path": "existing.pdf", "replaceExisting": true},
+        "preserve": {"bookmarks": true}
+    });
+    assert_eq!(
+        d_unknown_outline
+            .dispatch("extractPdf", &req, false, &Control::default())
+            .unwrap_err()
+            .0,
+        "PRESERVATION_UNMET"
+    );
+    assert_eq!(
+        fs::read(t.path().join("existing.pdf")).unwrap(),
+        b"existing"
+    );
 }
 
 #[test]
@@ -1031,6 +1068,7 @@ fn split_destination_collision_and_rollback() {
                     "outline": [],
                     "hasAttachments": false,
                     "metadata": {},
+                    "preservationEvidence": {"bookmarks": "[]"},
                     "pages": page_infos,
                 }),
                 vec![],
@@ -1295,6 +1333,7 @@ fn protect_dispatch_paths() {
                 "signatureValidity":"notChecked","actions":"absent",
                 "hasOutline":false,"outline":[],"hasAttachments":false,
                 "hasMetadata":false,"metadata":{},
+                "preservationEvidence":{"bookmarks":"[]"},
                 "pages":[{"pageNumber":1,"rotation":0,"annotationCount":0}]
             });
             if data == b"signed-marker" {

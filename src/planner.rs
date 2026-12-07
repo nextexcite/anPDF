@@ -152,6 +152,7 @@ impl BackendRegistry {
                         include_annotations,
                         include_forms,
                         crop,
+                        page_boxes: None,
                     },
                 }
             }

@@ -2483,6 +2483,13 @@ impl Drop for EchoGuard {
                 }
             }
         }
+        // Re-check after sigaction restoration so a signal arriving after
+        // PROMPT_FD was cleared (before handlers were unwound) still flushes.
+        if self.echo_modified && (!self.completed || PROMPT_SIGNAL.load(Ordering::SeqCst) != 0) {
+            unsafe {
+                libc::tcflush(self.fd, libc::TCIFLUSH);
+            }
+        }
     }
 }
 
@@ -4759,8 +4766,9 @@ mod tests {
         let err = super::prompt_secret_from_file("Password: ", &mut slave)
             .unwrap_err()
             .message();
-        let _master = waiter.join().unwrap();
+        let mut master = waiter.join().unwrap();
         assert!(err.contains("cancelled"), "{err}");
+        assert_eq!(super::take_prompt_signal(), Some(libc::SIGINT));
 
         let fl_sig = unsafe { libc::fcntl(slave_fd, libc::F_GETFL) };
         assert!(fl_sig >= 0 && (fl_sig & libc::O_NONBLOCK) == 0);
@@ -4768,17 +4776,39 @@ mod tests {
         assert_eq!(unsafe { libc::tcgetattr(slave_fd, &mut t_sig) }, 0);
         assert!((t_sig.c_lflag & libc::ECHO) != 0);
 
-        unsafe {
-            assert_eq!(
-                libc::fcntl(slave_fd, libc::F_SETFL, fl_sig | libc::O_NONBLOCK),
-                0
-            );
-        }
-        let mut extra = [0u8; 8];
-        let rem = slave.read(&mut extra);
-        assert!(
-            matches!(rem, Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
-            "{rem:?}"
-        );
+        // Definitively prove the unterminated canonical "secret" prefix was flushed.
+        master.write_all(b"clean\n").unwrap();
+        master.flush().unwrap();
+        let mut buf = [0u8; 32];
+        let n = slave.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"clean\n");
+
+        // 3. Late signal arriving after PROMPT_FD is cleared and completed=true still
+        //    flushes queued TTY input on EchoGuard::drop.
+        master.write_all(b"queued-secret\n").unwrap();
+        master.flush().unwrap();
+        let zero_action: libc::sigaction = unsafe { std::mem::zeroed() };
+        let guard = super::EchoGuard {
+            fd: slave_fd,
+            saved: t_sig,
+            saved_fl: Some(fl_sig),
+            echo_modified: true,
+            completed: true,
+            prev_actions: [
+                (libc::SIGINT, zero_action, false),
+                (libc::SIGTERM, zero_action, false),
+                (libc::SIGHUP, zero_action, false),
+            ],
+            _lock: super::PROMPT_LOCK.lock().unwrap_or_else(|e| e.into_inner()),
+        };
+        super::PROMPT_FD.store(-1, std::sync::atomic::Ordering::Release);
+        super::PROMPT_SIGNAL.store(libc::SIGINT, std::sync::atomic::Ordering::SeqCst);
+        drop(guard);
+        assert_eq!(super::take_prompt_signal(), Some(libc::SIGINT));
+
+        master.write_all(b"after\n").unwrap();
+        master.flush().unwrap();
+        let n2 = slave.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n2], b"after\n");
     }
 }

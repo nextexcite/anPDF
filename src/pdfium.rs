@@ -99,6 +99,12 @@ impl RenderPageBackend for PdfiumProvider {
             "includeForms": spec.include_forms,
             "output": output,
         });
+        if let Some((m, v)) = spec.page_boxes {
+            req["pageBoxes"] = json!({
+                "media": [m.0, m.1, m.2, m.3],
+                "visible": [v.0, v.1, v.2, v.3],
+            });
+        }
         if let Some(crop) = spec.crop {
             req["crop"] = json!({
                 "left": crop.left,
@@ -190,11 +196,26 @@ fn normalize_rect([x0, y0, x1, y1]: [f64; 4]) -> Option<BoxRect> {
     (l < r && b < t).then_some((l, b, r, t))
 }
 
-fn lopdf_page_boxes(input: &str, page_number: u64) -> Option<(BoxRect, BoxRect)> {
-    let doc = Document::load(input).ok()?;
-    let page_num = u32::try_from(page_number).ok()?;
-    let &page_id = doc.get_pages().get(&page_num)?;
-    let mut page = doc.get_dictionary(page_id).ok()?;
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LopdfPageBoxes {
+    Resolved(BoxRect, BoxRect),
+    Invalid,
+    Unavailable,
+}
+
+fn lopdf_page_boxes(input: &str, page_number: u64) -> LopdfPageBoxes {
+    let Ok(doc) = Document::load(input) else {
+        return LopdfPageBoxes::Unavailable;
+    };
+    let Ok(page_num) = u32::try_from(page_number) else {
+        return LopdfPageBoxes::Invalid;
+    };
+    let Some(&page_id) = doc.get_pages().get(&page_num) else {
+        return LopdfPageBoxes::Unavailable;
+    };
+    let Ok(mut page) = doc.get_dictionary(page_id) else {
+        return LopdfPageBoxes::Invalid;
+    };
     let mut media_obj: Option<&Object> = None;
     let mut crop_obj: Option<&Object> = None;
     let mut reached_root = false;
@@ -205,7 +226,9 @@ fn lopdf_page_boxes(input: &str, page_number: u64) -> Option<(BoxRect, BoxRect)>
             && let Ok(raw) = page.get(b"MediaBox")
             && !matches!(raw, Object::Null)
         {
-            let resolved = page.get_deref(b"MediaBox", &doc).ok()?;
+            let Ok(resolved) = page.get_deref(b"MediaBox", &doc) else {
+                return LopdfPageBoxes::Invalid;
+            };
             if !matches!(resolved, Object::Null) {
                 media_obj = Some(resolved);
             }
@@ -214,7 +237,9 @@ fn lopdf_page_boxes(input: &str, page_number: u64) -> Option<(BoxRect, BoxRect)>
             && let Ok(raw) = page.get(b"CropBox")
             && !matches!(raw, Object::Null)
         {
-            let resolved = page.get_deref(b"CropBox", &doc).ok()?;
+            let Ok(resolved) = page.get_deref(b"CropBox", &doc) else {
+                return LopdfPageBoxes::Invalid;
+            };
             if !matches!(resolved, Object::Null) {
                 crop_obj = Some(resolved);
             }
@@ -223,14 +248,19 @@ fn lopdf_page_boxes(input: &str, page_number: u64) -> Option<(BoxRect, BoxRect)>
             reached_root = true;
             break;
         };
-        let parent_id = parent.as_reference().ok()?;
+        let Ok(parent_id) = parent.as_reference() else {
+            return LopdfPageBoxes::Invalid;
+        };
         if !seen.insert(parent_id) {
-            return None;
+            return LopdfPageBoxes::Invalid;
         }
-        page = doc.get_dictionary(parent_id).ok()?;
+        let Ok(parent_dict) = doc.get_dictionary(parent_id) else {
+            return LopdfPageBoxes::Invalid;
+        };
+        page = parent_dict;
     }
     if !reached_root && (media_obj.is_none() || crop_obj.is_none()) {
-        return None;
+        return LopdfPageBoxes::Invalid;
     }
     fn deref_num<'a>(doc: &'a Document, mut o: &'a Object) -> Option<f64> {
         for _ in 0..8 {
@@ -254,10 +284,14 @@ fn lopdf_page_boxes(input: &str, page_number: u64) -> Option<(BoxRect, BoxRect)>
             deref_num(&doc, d)?,
         ])
     };
-    let media = parse_box(media_obj?)?;
+    let Some(media) = media_obj.and_then(parse_box) else {
+        return LopdfPageBoxes::Invalid;
+    };
     let visible = match crop_obj {
         Some(raw_crop) => {
-            let c = parse_box(raw_crop)?;
+            let Some(c) = parse_box(raw_crop) else {
+                return LopdfPageBoxes::Invalid;
+            };
             let (l, b, r, t) = (
                 media.0.max(c.0),
                 media.1.max(c.1),
@@ -267,12 +301,12 @@ fn lopdf_page_boxes(input: &str, page_number: u64) -> Option<(BoxRect, BoxRect)>
             if l < r && b < t {
                 (l, b, r, t)
             } else {
-                return None;
+                return LopdfPageBoxes::Invalid;
             }
         }
         None => media,
     };
-    Some((media, visible))
+    LopdfPageBoxes::Resolved(media, visible)
 }
 
 fn pdfium_rect_to_box(rect: PdfRect) -> Option<BoxRect> {
@@ -949,38 +983,73 @@ fn process_with_pdfium(pdfium: &Pdfium, request: &Value) -> Result<Value> {
                 ));
             }
             let (media, visible) = {
-                let page = document
-                    .pages()
-                    .get(idx)
-                    .map_err(|_| Error("INVALID_REQUEST", None))?;
-                lopdf_page_boxes(input_path, page_num)
-                    .or_else(|| {
-                        let pw = page.width().value;
-                        let ph = page.height().value;
-                        if !pw.is_finite() || !ph.is_finite() || pw <= 0.0 || ph <= 0.0 {
-                            return None;
-                        }
-                        let m = page
-                            .boundaries()
-                            .media()
-                            .ok()
-                            .and_then(|b| pdfium_rect_to_box(b.bounds))?;
-                        let v = match page.boundaries().crop() {
-                            Ok(crop_boundary) => {
-                                let c = pdfium_rect_to_box(crop_boundary.bounds)?;
-                                let (l, b, r, t) =
-                                    (m.0.max(c.0), m.1.max(c.1), m.2.min(c.2), m.3.min(c.3));
-                                if l < r && b < t {
-                                    (l, b, r, t)
-                                } else {
-                                    return None;
-                                }
-                            }
-                            Err(_) => m,
+                let (pw, ph) = {
+                    let page = document
+                        .pages()
+                        .get(idx)
+                        .map_err(|_| Error("INVALID_REQUEST", None))?;
+                    (page.width().value, page.height().value)
+                };
+                if let Some(pb) = request.get("pageBoxes") {
+                    if !pw.is_finite() || !ph.is_finite() || pw <= 0.0 || ph <= 0.0 {
+                        return Err(Error("INVALID_PDF", None));
+                    }
+                    let parse_json_box = |arr: &Value| -> Result<BoxRect> {
+                        let [a, b, c, d] =
+                            arr.as_array().ok_or(Error("INVALID_PDF", None))?.as_slice()
+                        else {
+                            return Err(Error("INVALID_PDF", None));
                         };
-                        Some((m, v))
-                    })
-                    .ok_or(Error("INVALID_PDF", None))?
+                        normalize_rect([
+                            a.as_f64().ok_or(Error("INVALID_PDF", None))?,
+                            b.as_f64().ok_or(Error("INVALID_PDF", None))?,
+                            c.as_f64().ok_or(Error("INVALID_PDF", None))?,
+                            d.as_f64().ok_or(Error("INVALID_PDF", None))?,
+                        ])
+                        .ok_or(Error("INVALID_PDF", None))
+                    };
+                    let m = parse_json_box(&pb["media"])?;
+                    let v = parse_json_box(&pb["visible"])?;
+                    if v.0 < m.0 || v.1 < m.1 || v.2 > m.2 || v.3 > m.3 {
+                        return Err(Error("INVALID_PDF", None));
+                    }
+                    (m, v)
+                } else {
+                    match lopdf_page_boxes(input_path, page_num) {
+                        LopdfPageBoxes::Resolved(m, v) => (m, v),
+                        LopdfPageBoxes::Invalid => return Err(Error("INVALID_PDF", None)),
+                        LopdfPageBoxes::Unavailable => {
+                            let page = document
+                                .pages()
+                                .get(idx)
+                                .map_err(|_| Error("INVALID_REQUEST", None))?;
+                            let pw = page.width().value;
+                            let ph = page.height().value;
+                            if !pw.is_finite() || !ph.is_finite() || pw <= 0.0 || ph <= 0.0 {
+                                return Err(Error("INVALID_PDF", None));
+                            }
+                            let m = page
+                                .boundaries()
+                                .media()
+                                .ok()
+                                .and_then(|b| pdfium_rect_to_box(b.bounds))
+                                .ok_or(Error("INVALID_PDF", None))?;
+                            let c = page
+                                .boundaries()
+                                .crop()
+                                .ok()
+                                .and_then(|b| pdfium_rect_to_box(b.bounds))
+                                .ok_or(Error("INVALID_PDF", None))?;
+                            let (l, b, r, t) =
+                                (m.0.max(c.0), m.1.max(c.1), m.2.min(c.2), m.3.min(c.3));
+                            if l < r && b < t {
+                                (m, (l, b, r, t))
+                            } else {
+                                return Err(Error("INVALID_PDF", None));
+                            }
+                        }
+                    }
+                }
             };
             let left = visible.0.max(req_left);
             let bottom = visible.1.max(req_bottom);
@@ -1322,7 +1391,11 @@ mod tests {
         doc.save(&pdf_path).unwrap();
 
         // Inherited MediaBox (-20,-20,220,220) intersected with child CropBox (0,0,200,200).
-        let (media, visible) = lopdf_page_boxes(pdf_path.to_str().unwrap(), 1).unwrap();
+        let LopdfPageBoxes::Resolved(media, visible) =
+            lopdf_page_boxes(pdf_path.to_str().unwrap(), 1)
+        else {
+            panic!("expected resolved page boxes");
+        };
         assert_eq!(media, (-20.0, -20.0, 220.0, 220.0));
         assert_eq!(visible, (0.0, 0.0, 200.0, 200.0));
 
@@ -1513,8 +1586,8 @@ mod tests {
         ind_doc.save(&ind_pdf_path).unwrap();
 
         assert_eq!(
-            lopdf_page_boxes(ind_pdf_path.to_str().unwrap(), 1).unwrap(),
-            ((0.0, 0.0, 200.0, 200.0), (50.0, 50.0, 150.0, 150.0))
+            lopdf_page_boxes(ind_pdf_path.to_str().unwrap(), 1),
+            LopdfPageBoxes::Resolved((0.0, 0.0, 200.0, 200.0), (50.0, 50.0, 150.0, 150.0))
         );
         let hidden_margin_png = tmp.path().join("hidden-margin.png");
         let err = process_with_pdfium(
@@ -1549,8 +1622,8 @@ mod tests {
             (80, 80)
         );
 
-        // Corrupted/disjoint present /CropBox returns None instead of falling back to MediaBox.
-        let mut bad_crop_doc = ind_doc;
+        // Corrupted/disjoint present /CropBox returns Invalid instead of falling back to MediaBox.
+        let mut bad_crop_doc = ind_doc.clone();
         bad_crop_doc
             .get_object_mut(ind_page_id)
             .unwrap()
@@ -1562,7 +1635,10 @@ mod tests {
             );
         let bad_crop_path = tmp.path().join("disjoint-cropbox.pdf");
         bad_crop_doc.save(&bad_crop_path).unwrap();
-        assert!(lopdf_page_boxes(bad_crop_path.to_str().unwrap(), 1).is_none());
+        assert_eq!(
+            lopdf_page_boxes(bad_crop_path.to_str().unwrap(), 1),
+            LopdfPageBoxes::Invalid
+        );
         let disjoint_png = tmp.path().join("disjoint-cropbox.png");
         let err = process_with_pdfium(
             &pdfium,
@@ -1577,5 +1653,117 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.0, "INVALID_PDF");
         assert!(!disjoint_png.exists());
+
+        // Malformed /CropBox also fails closed even when MediaBox is valid and PDFium
+        // FPDFPage_GetCropBox returns Err.
+        for (name, bad_val) in [
+            ("malformed-cropbox.pdf", Object::Name(b"Invalid".to_vec())),
+            ("dangling-cropbox.pdf", Object::Reference((999, 0))),
+        ] {
+            let mut doc_case = ind_doc.clone();
+            doc_case
+                .get_object_mut(ind_page_id)
+                .unwrap()
+                .as_dict_mut()
+                .unwrap()
+                .set("CropBox", bad_val);
+            let p = tmp.path().join(name);
+            doc_case.save(&p).unwrap();
+            assert_eq!(
+                lopdf_page_boxes(p.to_str().unwrap(), 1),
+                LopdfPageBoxes::Invalid
+            );
+            let out_png = tmp.path().join(format!("{name}.png"));
+            let err = process_with_pdfium(
+                &pdfium,
+                &json!({
+                    "input": p.to_str().unwrap(),
+                    "page": 1,
+                    "dpi": 72,
+                    "crop": {"left": 0.0, "bottom": 0.0, "right": 40.0, "top": 40.0},
+                    "output": out_png.to_str().unwrap(),
+                }),
+            )
+            .unwrap_err();
+            assert_eq!(err.0, "INVALID_PDF");
+            assert!(!out_png.exists());
+        }
+
+        // Verified absent /CropBox resolves to MediaBox and crops cleanly.
+        let mut absent_crop_doc = ind_doc;
+        absent_crop_doc
+            .get_object_mut(ind_page_id)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .remove(b"CropBox");
+        let absent_crop_path = tmp.path().join("absent-cropbox.pdf");
+        absent_crop_doc.save(&absent_crop_path).unwrap();
+        assert_eq!(
+            lopdf_page_boxes(absent_crop_path.to_str().unwrap(), 1),
+            LopdfPageBoxes::Resolved((0.0, 0.0, 200.0, 200.0), (0.0, 0.0, 200.0, 200.0))
+        );
+        let absent_crop_png = tmp.path().join("absent-cropbox.png");
+        process_with_pdfium(
+            &pdfium,
+            &json!({
+                "input": absent_crop_path.to_str().unwrap(),
+                "page": 1,
+                "dpi": 72,
+                "crop": {"left": 0.0, "bottom": 0.0, "right": 80.0, "top": 80.0},
+                "output": absent_crop_png.to_str().unwrap(),
+            }),
+        )
+        .unwrap();
+        let absent_img = image::open(&absent_crop_png).unwrap();
+        assert_eq!((absent_img.width(), absent_img.height()), (80, 80));
+
+        // Shifted-xref PDF where lopdf fails (Unavailable) and PDFium crop() errs:
+        // direct calls without verified pageBoxes still fail closed, while passing
+        // qpdf-resolved pageBoxes succeeds.
+        let mut shifted_bytes = std::fs::read(&absent_crop_path).unwrap();
+        let needle = b"200 200";
+        if let Some(pos) = shifted_bytes
+            .windows(needle.len())
+            .position(|w| w == needle)
+        {
+            shifted_bytes.splice(pos..pos + needle.len(), *b"9000 9000");
+        }
+        let shifted_path = tmp.path().join("shifted-absent-crop.pdf");
+        std::fs::write(&shifted_path, shifted_bytes).unwrap();
+        assert_eq!(
+            lopdf_page_boxes(shifted_path.to_str().unwrap(), 1),
+            LopdfPageBoxes::Unavailable
+        );
+        let shifted_fail_png = tmp.path().join("shifted-fail.png");
+        let err = process_with_pdfium(
+            &pdfium,
+            &json!({
+                "input": shifted_path.to_str().unwrap(),
+                "page": 1,
+                "dpi": 72,
+                "crop": {"left": 0.0, "bottom": 0.0, "right": 60.0, "top": 60.0},
+                "output": shifted_fail_png.to_str().unwrap(),
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err.0, "INVALID_PDF");
+        assert!(!shifted_fail_png.exists());
+
+        let shifted_ok_png = tmp.path().join("shifted-ok.png");
+        process_with_pdfium(
+            &pdfium,
+            &json!({
+                "input": shifted_path.to_str().unwrap(),
+                "page": 1,
+                "dpi": 72,
+                "crop": {"left": 0.0, "bottom": 0.0, "right": 60.0, "top": 60.0},
+                "pageBoxes": {"media": [0.0, 0.0, 9000.0, 9000.0], "visible": [0.0, 0.0, 9000.0, 9000.0]},
+                "output": shifted_ok_png.to_str().unwrap(),
+            }),
+        )
+        .unwrap();
+        let shifted_img = image::open(&shifted_ok_png).unwrap();
+        assert_eq!((shifted_img.width(), shifted_img.height()), (60, 60));
     }
 }
