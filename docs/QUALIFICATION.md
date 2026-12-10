@@ -4,6 +4,31 @@ Only the newest section describes the current baseline; older sections are
 historical evidence kept for audit. Status and the prioritized queue live in
 [ROADMAP.md](ROADMAP.md).
 
+## 0.5.1
+
+[v0.5.1](https://github.com/nextexcite/anPDF/releases/tag/v0.5.1) was published on 2026-12-07 as a development milestone, not production qualification. Tag `v0.5.1` points at commit `6cd45a7ff5c36fa0659e62d3c92fc43fcc6e807f` (including PR #36 read-only UX/AX enhancements and the OCI Debian snapshot update for `openssl 3.5.10`). Release workflow run [47745696291](https://github.com/nextexcite/anPDF/actions/runs/47745696291) passed all 13 jobs: `prepare`, `qualification / native`, `qualification / pdfium (ubuntu-26.04)`, `qualification / pdfium (ubuntu-26.04-arm)`, `qualification / pdfium (macos-26)`, `qualification / oci-smoke`, `qualification / forge-output`, `qualification / privacy`, `image (linux/amd64)`, `image (linux/arm64)`, `macos-arm64`, `image-index`, and `release`.
+
+### Published artifact verification
+
+- GHCR multi-architecture index: `ghcr.io/nextexcite/anpdf@sha256:9106147532a3fd52e88e00cb4a467997f611f9070bbb21c51ff3e02690e82e38` (tags `0.5.1-6cd45a7ff5c36fa0659e62d3c92fc43fcc6e807f`, `0.5.1`, `latest`).
+  - `linux/amd64` digest: `ghcr.io/nextexcite/anpdf@sha256:9d329782fdf6871d9dc4832b1cf79b287dfd23600025815b46a50f3617823262`.
+  - `linux/arm64` digest: `ghcr.io/nextexcite/anpdf@sha256:97e39b6985fed5bd62e1d2d492825e98f07c79aea811fae3d63109d7005041a2`.
+  - The release workflow pulled each per-architecture published digest and repeated the restricted smoke test before publishing the multi-architecture index.
+- macOS arm64 tarball: `anpdf-0.5.1-macos-arm64.tar.gz`, 6,663,399 bytes, SHA-256 `17cadbdc239551109cfe0770f9f1a08c1c79446b9a69057a2bd6d8532dae5edc` (matched `SHA256SUMS-macos-arm64.txt`).
+- Homebrew tap dispatch run [47748203237](https://github.com/nextexcite/homebrew-anpdf/actions/runs/47748203237) succeeded; tap commit `8dfeb005a` (`update anpdf to v0.5.1`) updated the formula.
+- Release assets include per-architecture SPDX SBOMs (`anpdf-linux-{amd64,arm64}.spdx.json`), Grype reports (`anpdf-linux-{amd64,arm64}.grype.json`), OCI audit reports (`oci-audit-report-linux-{amd64,arm64}.json`), digest files, checksum files, the macOS tarball, and `SHA256SUMS-macos-arm64.txt`.
+
+### Exact OCI license/advisory audit
+
+The 0.5.1 release workflow regenerated scans from the exact release images before push. Passing the policy gate is not a vulnerability-free claim.
+
+| Architecture | SBOM packages | Debian entries | Rust crates | Missing expected Debian packages | Unexpected Rust crates | Disallowed licenses | Fixable High/Critical |
+| --- | ---: | ---: | ---: | --- | --- | --- | --- |
+| linux/amd64 | 269 | 81 | 186 | 0 | 0 | 0 | 0 |
+| linux/arm64 | 267 | 81 | 184 | 0 | 0 | 0 | 0 |
+
+Both architectures recorded identical Grype severity totals: 54 High, 59 Medium, 10 Low, and 53 Negligible (0 Critical, 0 Unknown). By fix state: all 54 High, 59 Medium, 10 Low, and 3 Negligible were `wont-fix`; 50 Negligible were `not-fixed`.
+
 ## 0.5.0
 
 [v0.5.0](https://github.com/nextexcite/anPDF/releases/tag/v0.5.0) was published on 2026-11-25 as a prerelease/development milestone, not production qualification. Tag `v0.5.0` points at merge commit `76ae8214e7a0cd4f897372cc8306d139ed977a48`. Release workflow run [45629808514](https://github.com/nextexcite/anPDF/actions/runs/45629808514) validated the tag/version, reran qualification on that exact tree, and only then built and published artifacts. Every qualification lane completed successfully: `native`, `pdfium (ubuntu-26.04)`, `pdfium (ubuntu-26.04-arm)`, `pdfium (macos-26)`, `oci-smoke`, `forge-output`, and `privacy`. This is the first exact-release-tree hosted native Linux arm64 full-corpus evidence; the macOS lane also exercised the hosted unit suite containing the RSS-limit test.

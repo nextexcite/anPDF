@@ -1,6 +1,6 @@
 # anPDF
 
-Inspect, assemble, compress, and protect PDFs locally from a terminal, script, or AI agent. The CLI and MCP server need no account or background service. [v0.5.0](https://github.com/nextexcite/anPDF/releases/tag/v0.5.0) is a published development milestone, not a production qualification.
+Inspect, assemble, compress, and protect PDFs locally from a terminal, script, or AI agent. The CLI and MCP server need no account or background service. [v0.5.1](https://github.com/nextexcite/anPDF/releases/tag/v0.5.1) is a published development milestone, not a production qualification.
 
 ## Install
 
@@ -16,7 +16,7 @@ anpdf --version
 **Linux amd64 or arm64 (containerized only):** Linux deployment and runtime usage require the OCI image, which bundles pinned `qpdf 12.4.2` (`ANPDF_QPDF_EXACT=1`) and `PDFium` under a non-root read-only filesystem. Native Linux host packages or bare-metal installations are not supported. Try discovery without mounting any files:
 
 ```sh
-docker run --rm --network=none --read-only ghcr.io/nextexcite/anpdf:0.5.0 operations
+docker run --rm --network=none --read-only ghcr.io/nextexcite/anpdf:0.5.1 operations
 ```
 
 For workspace mounts (`--root /data`), non-root permissions (`65532:65532`), and local OCI builds, see [container instructions](docs/BUILD.md#oci-recipe-and-local-reproduction). Source builds (`cargo build --locked` with the [pinned Rust toolchain](rust-toolchain.toml), `qpdf` 12.x ≥12.4.2, and [PDFium setup](docs/BUILD.md#default-content-engine)) are for repository development and qualification only.
