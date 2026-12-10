@@ -5,7 +5,7 @@ description: Uses local anPDF to inspect or check PDFs, combine, extract, split,
 
 # Process PDFs with anPDF
 
-Use the configured anPDF MCP tools if available; otherwise use the installed `anpdf` CLI. Read the exposed tool schema or run `anpdf <command> --help`, `anpdf operations`, or `anpdf schema <operationId>` when you need the installed version's contract. Do not start an HTTP server just to process a local file.
+Use the configured anPDF MCP tools if available; otherwise use `anpdf` CLI. On **Linux**, run `anPDF` exclusively via its OCI container image (`--network=none --read-only`, mounting only the dedicated workspace at `/data`) rather than installing or invoking a bare Linux host binary; on **macOS (Apple Silicon)**, use the Homebrew-installed `anpdf` CLI or MCP server. Read the exposed tool schema or run `anpdf <command> --help`, `anpdf operations`, or `anpdf schema <operationId>` when you need the installed version's contract. Do not start an HTTP server just to process a local file.
 
 Pin a dedicated workspace (`--root` for CLI, configured root for MCP). Use paths relative to that root, name an explicit distinct destination (`-o` for single-output CLI commands), and leave replacement off unless the user authorizes overwriting that destination. A collision is not permission to retry with `--replace`. CLI `--dry-run` checks request and destination policy, not document contents, credentials, preservation, or size targets.
 

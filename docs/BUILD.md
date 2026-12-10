@@ -20,12 +20,17 @@ Versioning convention: `< 0.5.0` tags use clean milestone versions (`0.3.0`, `v0
 
 ## Default content engine
 
-Standard native, Homebrew, and OCI releases use PDFium for `extractText` and
-`renderPage`; qpdf remains the structural engine. PDFOxide ships separately under
-its own preview tag. `cargo build --locked` includes PDFium support;
-`cargo build --locked --no-default-features` builds the structural-only variant.
-Source builds need `python3 build/get-pdfium.py build/work/pdfium` and either
-`ANPDF_PDFIUM_LIB` set to its printed path or the library installed beside the binary.
+Standard releases use PDFium for `extractText` and `renderPage`; qpdf remains the
+structural engine. **Linux runtime deployment and usage are OCI container-only**
+(bundling pinned `qpdf 12.4.2`, `ANPDF_QPDF_EXACT=1`, and `PDFium`; native Linux
+host binaries/packages are not distributed or supported). **Apple Silicon (macOS)**
+continues to ship natively via Homebrew (`brew install anpdf`, which installs
+`qpdf` and bundles `libpdfium.dylib`). PDFOxide ships separately under its own
+preview tag. `cargo build --locked` includes PDFium support and
+`cargo build --locked --no-default-features` builds the structural-only variant;
+local Linux source builds (using `python3 build/get-qpdf.py build/work/qpdf` and
+`python3 build/get-pdfium.py build/work/pdfium`) are for repository development,
+CI, and release qualification only.
 
 Library precedence is `--pdfium-lib` > `ANPDF_PDFIUM_LIB` >
 `<canonical-executable-dir>/../lib/anpdf/libpdfium.{so,dylib}` >

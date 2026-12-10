@@ -23,7 +23,7 @@ schemas. The discovery wall time is an upper bound, not every job's deadline.
 | decryptPdf | decrypt | POST /v1/decrypt | decryptPdf |
 
 CLI discovery/utility commands: `operations`, `schema <operationId>`, `completions <bash|zsh|fish>`, `help [command]` / `--help` / `-h`, `version` / `--version` / `-V`. Top-level help groups commands by task and shared options by purpose for discovery, but the command syntax remains flat (`anpdf reorder`, not a nested action family). Per-command help puts operation semantics and examples first, then separates output, operation-specific, credential, safety/server, and shared backend/transport options.
-When neither `--qpdf` nor `ANPDF_QPDF` is set, the CLI/server checks standard system paths (`/opt/qpdf/bin/qpdf`, `/usr/bin/qpdf`, `/opt/homebrew/bin/qpdf`, `/usr/local/bin/qpdf`) and trusted `PATH` directories (absolute, owned by the effective user or root, without group/other write bits).
+Supported Linux deployment and runtime usage run inside the OCI container image (which sets `ANPDF_QPDF=/opt/qpdf/bin/qpdf`, `ANPDF_QPDF_EXACT=1`, and `ANPDF_PDFIUM_LIB=/usr/local/lib/anpdf/libpdfium.so`); Apple Silicon (macOS) uses Homebrew's `qpdf` and bundled `libpdfium.dylib`. When neither `--qpdf` nor `ANPDF_QPDF` is set (Homebrew or local source development/testing), the CLI/server checks standard system paths (`/opt/qpdf/bin/qpdf`, `/usr/bin/qpdf`, `/opt/homebrew/bin/qpdf`, `/usr/local/bin/qpdf`) and trusted `PATH` directories (absolute, owned by the effective user or root, without group/other write bits).
 
 For a single-output agent task, start MCP with a runner-owned publication policy:
 

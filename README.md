@@ -13,13 +13,13 @@ brew install anpdf
 anpdf --version
 ```
 
-**Linux amd64 or arm64:** the OCI image includes qpdf and PDFium. Try discovery without mounting any files:
+**Linux amd64 or arm64 (containerized only):** Linux deployment and runtime usage require the OCI image, which bundles pinned `qpdf 12.4.2` (`ANPDF_QPDF_EXACT=1`) and `PDFium` under a non-root read-only filesystem. Native Linux host packages or bare-metal installations are not supported. Try discovery without mounting any files:
 
 ```sh
 docker run --rm --network=none --read-only ghcr.io/nextexcite/anpdf:0.5.0 operations
 ```
 
-For input/output mounts and non-root permissions, see the [container instructions](docs/BUILD.md). For a source build, use `cargo build --locked` with the [pinned Rust toolchain](rust-toolchain.toml), qpdf 12.x ≥12.4.2 (12.4.2 qualified), and [PDFium setup](docs/BUILD.md#default-content-engine) for text extraction and rendering.
+For workspace mounts (`--root /data`), non-root permissions (`65532:65532`), and local OCI builds, see [container instructions](docs/BUILD.md#oci-recipe-and-local-reproduction). Source builds (`cargo build --locked` with the [pinned Rust toolchain](rust-toolchain.toml), `qpdf` 12.x ≥12.4.2, and [PDFium setup](docs/BUILD.md#default-content-engine)) are for repository development and qualification only.
 
 ## Try it on a document
 
@@ -60,7 +60,7 @@ Use `anpdf operations` to discover operation IDs and `anpdf schema compressPdf` 
 anpdf inspect --root . --request-json '{"input":{"path":"report.pdf"}}' --json
 ```
 
-Start local **MCP over stdio** with `anpdf mcp --root .` in a dedicated workspace. To allow just one new compression output, use `anpdf mcp --root . --output-only compact.pdf --output-operation compressPdf --output-byte-ceiling 3000000`. This limits what **that server** can publish, not what other tools can write. Use `tools/list` for the current session; use the [anPDF skill](.agents/skills/processing-pdfs-with-anpdf/SKILL.md) when giving an agent document tasks.
+Start local **MCP over stdio** with `anpdf mcp --root .` in a dedicated workspace (on Linux, run `mcp --root /data` inside the OCI container with `-i --network=none --read-only` and only that workspace mounted). To allow just one new compression output, use `anpdf mcp --root . --output-only compact.pdf --output-operation compressPdf --output-byte-ceiling 3000000`. This limits what **that server** can publish, not what other tools can write. Use `tools/list` for the current session; use the [anPDF skill](.agents/skills/processing-pdfs-with-anpdf/SKILL.md) when giving an agent document tasks.
 
 For **authenticated loopback HTTP**, see [protocol setup](docs/PROTOCOLS.md) and the [OpenAPI contract](contracts/v1/openapi.json). Remote multi-user hosting is not supported.
 
